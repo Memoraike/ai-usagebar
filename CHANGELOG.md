@@ -5,6 +5,30 @@
 - **Claude Code: recognize the plan from its profile when OAuth credentials omit it.**
   This prevents a verified Ultra account from showing a fabricated empty session.
 
+## [1.52.1] — 2026-11-14
+
+### Fixed
+
+- **Custom providers (`[[custom]]`):** redact API keys in `.last_error`,
+  `usage.json`, and surfaced error messages, and strip URLs carrying query
+  tokens from `reqwest` request errors (#631).
+
+- **`detect` recognizes macOS `[keychain]` API-key entries.** Auto-detection
+  previously checked only environment variables and inline `api_key` settings,
+  leaving vendors configured solely through `[keychain]` unenabled until
+  `enabled = true` was set by hand (#629).
+
+- **Tray `kc:` key checks keep the Keychain service name in failed verdicts.**
+  `run_key_check` previously passed the Keychain service name to `scrub_key`,
+  turning missing or locked Keychain diagnostics (and their
+  `security add-generic-password` guidance) into `[key]` or a partial-echo
+  notice (#627).
+
+- **Keychain-backed named API-key accounts pass config validation.** Adding a
+  Keychain reference for a `[[<vendor>.accounts]]` entry without `api_key_env`
+  or an inline `api_key` previously failed `Config::validate()` because only
+  env and inline sources were checked (#625).
+
 ## [1.52.0] — 2026-11-13
 
 ### Fixed
@@ -5520,7 +5544,8 @@ vendors. Highlights:
 - Live API smoke test suite (`make smoke`) that exercises the real
   undocumented endpoints to detect schema drift before users do.
 
-[Unreleased]: https://github.com/akitaonrails/ai-usagebar/compare/v1.52.0...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-usagebar/compare/v1.52.1...HEAD
+[1.52.1]: https://github.com/akitaonrails/ai-usagebar/compare/v1.52.0...v1.52.1
 [1.52.0]: https://github.com/akitaonrails/ai-usagebar/compare/v1.51.0...v1.52.0
 [1.51.0]: https://github.com/akitaonrails/ai-usagebar/compare/v1.50.0...v1.51.0
 [1.50.0]: https://github.com/akitaonrails/ai-usagebar/compare/v1.49.0...v1.50.0
