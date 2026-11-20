@@ -110,9 +110,18 @@ pub struct UiConfig {
     pub overview_vendors: Option<Vec<VendorId>>,
     /// Layout style for vendor navigation in the TUI: sidebar | navbar | none.
     pub vendor_box: Option<VendorBoxStyle>,
+    /// Whether to ask each provider's official status page what it flags as
+    /// abnormal and colour the provider's name with it. `None` → on.
+    pub provider_status: Option<bool>,
 }
 
 impl UiConfig {
+    /// `false` only when `[ui] provider_status = false`: no status page is
+    /// contacted and no entry carries an `incident`.
+    pub fn provider_status(&self) -> bool {
+        self.provider_status.unwrap_or(true)
+    }
+
     pub fn vendor_box(&self) -> VendorBoxStyle {
         self.vendor_box.unwrap_or_default()
     }
@@ -311,6 +320,11 @@ pub struct AnthropicConfig {
     /// Keychain/`~/.claude` login doesn't add a redundant "Claude" tab. Ignored
     /// when there are no named accounts, so Anthropic never loses its only tab.
     pub show_default_account: bool,
+    /// Display name for the default (unnamed) Claude account, e.g. `home`,
+    /// so its tab reads `Claude · home` as a named account's does. Display
+    /// only: the default account's credentials, cache and `--account` selection
+    /// are unchanged. Unset (or blank) keeps the plain `Claude` label.
+    pub default_label: Option<String>,
     /// Where the Claude **Desktop app**'s saved account profiles live. Defaults
     /// to `~/.claude-acc/profiles`, the store claude-acc
     /// (<https://github.com/ohmaseclaro/claude-acc>) creates — `account switch`
@@ -330,6 +344,7 @@ impl Default for AnthropicConfig {
             accounts: Vec::new(),
             accounts_dir: None,
             show_default_account: true,
+            default_label: None,
             desktop_profiles_dir: None,
             desktop_prepare_binary: None,
         }
@@ -413,6 +428,15 @@ impl CredentialProbes<'static> {
 }
 
 impl AnthropicConfig {
+    /// `default_label` as a single trimmed line, or `None` when unset or blank.
+    /// Display only. Validation rejects control characters on load, so the
+    /// line collapse here is a second guard for values built in code.
+    pub fn resolved_default_label(&self) -> Option<String> {
+        let label = crate::display::sanitize_untrusted_line(self.default_label.as_deref()?);
+        let label = label.trim();
+        (!label.is_empty()).then(|| label.to_string())
+    }
+
     /// Every extra account: the explicit `[[anthropic.accounts]]` entries plus
     /// any auto-discovered under [`accounts_dir`](AnthropicConfig::accounts_dir).
     /// Explicit entries take precedence on a label clash. This is what tabs and
@@ -2291,6 +2315,13 @@ pub struct CustomProviderConfig {
     /// A built-in vendor slug whose mark supporting frontends may use.
     /// `None` preserves the custom provider's `short_name` tag.
     pub brand: Option<String>,
+    /// Optional service group slug (`[a-z0-9][a-z0-9_-]{0,31}`). Must be set
+    /// together with `account` so participating entries share one category with
+    /// account tabs (`custom:<group>@<account>`) while keeping their own `id`,
+    /// endpoint, credentials, and cache directory.
+    pub group: Option<String>,
+    /// Optional account label paired with `group`.
+    pub account: Option<String>,
     pub enabled: bool,
     /// `https://` unless `allow_http`; never carries `user:pass@`.
     pub url: String,
@@ -2321,6 +2352,8 @@ impl Default for CustomProviderConfig {
             name: String::new(),
             short_name: String::new(),
             brand: None,
+            group: None,
+            account: None,
             enabled: false,
             url: String::new(),
             allow_http: false,
@@ -2397,6 +2430,15 @@ impl CustomProviderConfig {
         format!("[[custom]] id = {:?}", self.id)
     }
 
+    /// Stable report id: `custom:<group>@<account>` when grouped, otherwise
+    /// `custom:<id>`. Cache directories and `--vendor` lookup still key on `id`.
+    pub fn report_id(&self) -> String {
+        match (self.group.as_deref(), self.account.as_deref()) {
+            (Some(group), Some(account)) => format!("custom:{group}@{account}"),
+            _ => format!("custom:{}", self.id),
+        }
+    }
+
     /// Env var (when `api_key_env` is set) → inline `api_key` → a
     /// `Credentials` error that names the section and never the key.
     pub fn resolve_api_key(&self) -> Result<String> {
@@ -2456,6 +2498,25 @@ impl CustomProviderConfig {
                 "brand {brand:?} must name a built-in vendor (it borrows that \
                  vendor's mark); leave it unset to keep the short_name tag"
             )));
+        }
+        match (self.group.as_deref(), self.account.as_deref()) {
+            (None, None) => {}
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(bad(
+                    "`group` and `account` must be set together on a [[custom]] entry".into(),
+                ));
+            }
+            (Some(group), Some(account)) => {
+                if !is_valid_custom_id(group) {
+                    return Err(bad(format!(
+                        "group {group:?} must match [a-z0-9][a-z0-9_-]{{0,31}}"
+                    )));
+                }
+                if account.contains('@') {
+                    return Err(bad(format!("account {account:?} must not contain '@'")));
+                }
+                validate_account_label_for(&section, account)?;
+            }
         }
         let url = reqwest::Url::parse(&self.url)
             .map_err(|_| bad(format!("url {:?} is not a valid URL", self.url)))?;
@@ -3407,6 +3468,21 @@ impl Config {
                 )));
             }
         }
+        if let Some(raw) = &self.anthropic.default_label {
+            if raw.chars().any(char::is_control) {
+                return Err(AppError::Other(
+                    "[anthropic] default_label must be a single line without control characters"
+                        .into(),
+                ));
+            }
+            if let Some(label) = self.anthropic.resolved_default_label()
+                && labels.contains(&label)
+            {
+                return Err(AppError::Other(format!(
+                    "[anthropic] default_label {label:?} collides with an [[anthropic.accounts]] label"
+                )));
+            }
+        }
         let mut openai_labels = HashSet::new();
         for account in &self.openai.accounts {
             validate_account_label_for("openai", &account.label)?;
@@ -3477,6 +3553,9 @@ impl Config {
         let mut ids = HashSet::new();
         let mut short_names: HashSet<&str> =
             VendorId::all().iter().map(|v| v.short_name()).collect();
+        let mut group_accounts = HashSet::new();
+        let mut group_names: std::collections::HashMap<&str, &str> =
+            std::collections::HashMap::new();
         for (index, custom) in self.custom.iter().enumerate() {
             custom.validate(index)?;
             if !ids.insert(custom.id.as_str()) {
@@ -3490,6 +3569,41 @@ impl Config {
                     "{}: short_name {:?} is already used by a built-in vendor or another [[custom]] entry",
                     custom.section_label(),
                     custom.short_name
+                )));
+            }
+            if let (Some(group), Some(account)) =
+                (custom.group.as_deref(), custom.account.as_deref())
+            {
+                if !group_accounts.insert((group, account)) {
+                    return Err(AppError::Other(format!(
+                        "{}: duplicate account {:?} in custom group {:?}",
+                        custom.section_label(),
+                        account,
+                        group
+                    )));
+                }
+                if let Some(&existing_name) = group_names.get(group) {
+                    if existing_name != custom.name {
+                        return Err(AppError::Other(format!(
+                            "{}: group {:?} already uses display name {:?} (got {:?})",
+                            custom.section_label(),
+                            group,
+                            existing_name,
+                            custom.name
+                        )));
+                    }
+                } else {
+                    group_names.insert(group, custom.name.as_str());
+                }
+            }
+        }
+        for custom in &self.custom {
+            if custom.group.is_none() && group_names.contains_key(custom.id.as_str()) {
+                return Err(AppError::Other(format!(
+                    "{}: ungrouped id {:?} collides with custom group {:?}",
+                    custom.section_label(),
+                    custom.id,
+                    custom.id
                 )));
             }
         }
@@ -4638,6 +4752,15 @@ api_key = "synthetic-account"
     }
 
     #[test]
+    fn provider_status_is_on_unless_switched_off() {
+        assert!(Config::default().ui.provider_status());
+        let on = write_toml("[ui]\nprovider_status = true\n");
+        assert!(Config::load_from(on.path()).unwrap().ui.provider_status());
+        let off = write_toml("[ui]\nprovider_status = false\n");
+        assert!(!Config::load_from(off.path()).unwrap().ui.provider_status());
+    }
+
+    #[test]
     fn vendor_box_defaults_to_sidebar_and_parses_each_variant() {
         assert_eq!(Config::default().ui.vendor_box(), VendorBoxStyle::Sidebar);
         for (text, want) in [
@@ -5706,6 +5829,52 @@ api_key = "sk-ant-admin01-side"
         // A typo names the offending label and lists the known ones.
         let err = format!("{:?}", c.anthropic.account("missing").unwrap_err());
         assert!(err.contains("missing") && err.contains("work"), "{err}");
+    }
+
+    #[test]
+    fn default_label_rejects_control_characters_and_blank_is_unset() {
+        for bad in ["\\nhome", "ho\\tme", "a\\u001b[31mb"] {
+            let f = write_toml(&format!("[anthropic]\ndefault_label = \"{bad}\"\n"));
+            let err = Config::load_from(f.path()).unwrap_err().to_string();
+            assert!(err.contains("default_label"), "{bad:?}: {err}");
+        }
+        let f = write_toml("[anthropic]\ndefault_label = \"  home  \"\n");
+        let cfg = Config::load_from(f.path()).unwrap();
+        assert_eq!(
+            cfg.anthropic.resolved_default_label().as_deref(),
+            Some("home")
+        );
+        let f = write_toml("[anthropic]\ndefault_label = \"   \"\n");
+        let cfg = Config::load_from(f.path()).unwrap();
+        assert_eq!(cfg.anthropic.resolved_default_label(), None);
+    }
+
+    #[test]
+    fn default_label_colliding_with_a_named_account_is_rejected() {
+        let f = write_toml(
+            r#"
+            [anthropic]
+            default_label = "work"
+
+            [[anthropic.accounts]]
+            label = "work"
+            credentials_path = "/creds/work.json"
+            "#,
+        );
+        let err = Config::load_from(f.path()).unwrap_err().to_string();
+        assert!(err.contains("default_label \"work\" collides"), "{err}");
+        // Labels compare case-sensitively, as duplicate account labels do.
+        let f = write_toml(
+            r#"
+            [anthropic]
+            default_label = "Work"
+
+            [[anthropic.accounts]]
+            label = "work"
+            credentials_path = "/creds/work.json"
+            "#,
+        );
+        assert!(Config::load_from(f.path()).is_ok());
     }
 
     #[test]
@@ -7837,5 +8006,113 @@ enabled = true
         cfg.keychain.insert("zai".into(), "Svc".into());
         cfg.keychain.insert("zai.work".into(), "SvcWork".into());
         cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn custom_provider_group_and_account_validation() {
+        let make = |id: &str, short: &str, name: &str, group: Option<&str>, acct: Option<&str>| {
+            CustomProviderConfig {
+                id: id.into(),
+                name: name.into(),
+                short_name: short.into(),
+                group: group.map(str::to_owned),
+                account: acct.map(str::to_owned),
+                enabled: true,
+                url: "https://api.example.com/usage".into(),
+                api_key: Some("secret".into()),
+                metrics: vec![CustomMetricSpec {
+                    label: "Quota".into(),
+                    percent: Some("/pct".into()),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }
+        };
+
+        let cfg_with = |custom: Vec<CustomProviderConfig>| Config {
+            custom,
+            ..Default::default()
+        };
+
+        // Valid grouped pair sharing a display name.
+        let cfg = cfg_with(vec![
+            make(
+                "gem_personal",
+                "gmp",
+                "Gemini",
+                Some("gemini"),
+                Some("personal"),
+            ),
+            make("gem_work", "gmw", "Gemini", Some("gemini"), Some("work")),
+        ]);
+        cfg.validate().unwrap();
+        assert_eq!(cfg.custom[0].report_id(), "custom:gemini@personal");
+        assert_eq!(cfg.custom[1].report_id(), "custom:gemini@work");
+
+        // Incomplete pair: group without account, and account without group.
+        assert!(
+            cfg_with(vec![make("g1", "gaa", "Gemini", Some("gemini"), None)])
+                .validate()
+                .is_err()
+        );
+        assert!(
+            cfg_with(vec![make("g1", "gab", "Gemini", None, Some("personal"))])
+                .validate()
+                .is_err()
+        );
+
+        // Duplicate (group, account).
+        assert!(
+            cfg_with(vec![
+                make("g1", "gac", "Gemini", Some("gemini"), Some("work")),
+                make("g2", "gad", "Gemini", Some("gemini"), Some("work")),
+            ])
+            .validate()
+            .is_err()
+        );
+
+        // Conflicting display names within the same group.
+        assert!(
+            cfg_with(vec![
+                make("g1", "gae", "Gemini", Some("gemini"), Some("personal")),
+                make("g2", "gaf", "Google Gemini", Some("gemini"), Some("work")),
+            ])
+            .validate()
+            .is_err()
+        );
+
+        // Invalid group slug or '@' in account.
+        assert!(
+            cfg_with(vec![make(
+                "g1",
+                "gag",
+                "Gemini",
+                Some("Bad Group"),
+                Some("work")
+            )])
+            .validate()
+            .is_err()
+        );
+        assert!(
+            cfg_with(vec![make(
+                "g1",
+                "gah",
+                "Gemini",
+                Some("gemini"),
+                Some("a@b")
+            )])
+            .validate()
+            .is_err()
+        );
+
+        // Ungrouped id colliding with a group slug.
+        assert!(
+            cfg_with(vec![
+                make("gemini", "gai", "Gemini Solo", None, None),
+                make("gem_work", "gaj", "Gemini", Some("gemini"), Some("work")),
+            ])
+            .validate()
+            .is_err()
+        );
     }
 }

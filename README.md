@@ -306,7 +306,7 @@ Keychain entry is checked only after the env var and any inline key miss.
 | SuperGrok | Existing `grok login` (its `auth.json` key, or its ACP extension) | Opt in, install the official Grok CLI, and run `grok login`. This reports the consumer subscription pool — included usage, reset, per-product slices, and additional usage when billed. The Management API balance is a separate row. [Setup and limits](docs/grok.md). |
 | Grok Bot | Existing Grok Bot desktop sign-in (Linux and macOS) | Opt in, install the Grok Bot desktop app, and sign in to it once. This reports the app's weekly included-usage pool — not the Management API balance, and not the Grok Build subscription. Refreshed tokens stay in ai-usagebar's cache; the app's own file is never written. |
 | MiniMax | Token Plan subscription key | Opt in with `MINIMAX_API_KEY` or config. Choose the matching global or China region; pay-as-you-go keys do not work. |
-| Google Antigravity | Local Antigravity server, `agy` itself, saved Google session, or `agy` status line | Opt in. The desktop products provide quota through their local server. With the `agy` CLI installed, quota is read from `agy -p "/quota"` — the figures its own Models & Quota page shows — at most every two minutes. The `agy` CLI can also provide its live session quotas through the macOS status-line integration (see [Multiple Antigravity CLI accounts](#multiple-antigravity-cli-accounts-macos)); the saved-session Cloud Code API fallback answers when neither can, and is labelled `Google API` in the TUI. |
+| Google Antigravity | Local Antigravity server, `agy` itself, saved Google session, or `agy` status line | Opt in. The desktop products provide quota through their local server. With the `agy` CLI installed, quota is read from `agy -p "/quota"` — the figures its own Models & Quota page shows — at most every two minutes. The `agy` CLI can also provide its live session quotas through the macOS and Linux status-line integration (see [Multiple Antigravity CLI accounts](#multiple-antigravity-cli-accounts-macos-and-linux)); the saved-session Cloud Code API fallback answers when neither can, and is labelled `Google API` in the TUI. |
 | Cursor | Existing Cursor IDE or `cursor-agent` login | Opt in and sign in once. `cursor-agent` is the headless fallback. |
 | Kiro CLI | Existing kiro-cli login | Opt in and run `kiro-cli login` once. ai-usagebar refreshes the session when needed. |
 | Nous Research | OAuth device flow | Enable `[nous]`, click **Log in with Nous Research** in the Omarchy settings panel, or run `ai-usagebar auth nous login`. Credentials are kept in ai-usagebar's separate platform config directory (`~/.config/ai-usagebar/credentials.json` on Linux). |
@@ -322,9 +322,16 @@ Keychain entry is checked only after the env var and any inline key miss.
 
 ### Nous credits and OpenCode Go
 
-Nous usage percentage is calculated from the subscription-credit pool only:
-`(monthly subscription credits - subscription credits remaining) / monthly subscription credits`.
-Top-up/purchased credits are not mixed into that percentage. When the Portal
+Nous plans come in two shapes, and the percentage follows whichever the Portal
+reports. A plan with rolling limits reports consumption for today, this week,
+this month and large models for the month, and leaves its credit balances at
+zero; the percentage is then the window closest to its limit, each window gets
+its own meter and countdown in the panels and the tooltip, and the credit rows
+stay visible as a secondary balance. A plan with a credit allocation reports no
+windows, and the percentage is calculated from the subscription-credit pool
+only: `(monthly subscription credits - subscription credits remaining) /
+monthly subscription credits`. Top-up/purchased credits are not mixed into that
+percentage. When the Portal
 reports them, the tooltip and TUI show subscription credits, top-up credits, and
 total usable credits as separate values. `[nous] headline = "amount"` puts those
 credits still usable on the bar instead of the percentage, the way the
@@ -815,6 +822,19 @@ and an `Activity` text row reading `2 working · 1 waiting`. Both are omitted,
 not zeroed, while that account has nothing running; see
 [Local context overlay](#local-context-overlay).
 
+A Claude, Anthropic API, Codex, Cursor or GitHub Copilot entry whose official
+status page flags one of the provider's own components also carries `incident`:
+`{"severity": "degraded_performance", "title": "…", "url": "https://…"}`.
+`severity` is the status the page shows — `degraded_performance`,
+`partial_outage`, `major_outage` or `under_maintenance` — and `url` is the
+status page's address. The TUI and the Windows/macOS popover give the provider's name the
+page's colour for that status (yellow, orange, red, blue) and put a `▲` / alert
+mark beside it, so the name's colour is not the only signal. The field is
+omitted when the page flags nothing or could not be reached, so its absence is
+not a health claim. `[ui] provider_status = false` turns the check off.
+Sources, matching and caching are in
+[docs/vendor-endpoints.md](docs/vendor-endpoints.md#service-status).
+
 ## Standalone TUI
 
 The TUI does not depend on Waybar. Run it directly in a local terminal, over
@@ -1163,7 +1183,7 @@ Claude Desktop or CLI login. The dedicated
 - Waybar modules for personal and work subscriptions;
 - macOS Desktop and CLI switching, backups, and history conflicts.
 
-### Multiple Antigravity CLI accounts (macOS)
+### Multiple Antigravity CLI accounts (macOS and Linux)
 
 If you keep separate `agy` terminal sessions signed into different Google
 accounts, install the official status-line integration once:
@@ -1177,7 +1197,7 @@ configuration. The popover and `ai-usagebar usage --json` then show one entry
 per distinct account with a live `agy` process; multiple terminals for the same
 account are deduplicated, and the number of entries follows the active
 accounts. Names use a masked address such as `j***@gmail.com`.
-Public account IDs are opaque and stable on this Mac; sessions remain listed
+Public account IDs are opaque and stable on this machine; sessions remain listed
 while `agy` is running, with snapshots marked stale after 15 minutes without a
 new status-line payload.
 
@@ -1191,7 +1211,10 @@ status line while preserving other Antigravity settings, run:
 ai-usagebar antigravity remove-statusline
 ```
 
-This multi-account integration is currently macOS-only.
+This multi-account integration supports macOS and Linux (including WSL). On
+Linux, sessions launched with isolated `HOME` directories need a shared
+`XDG_CACHE_HOME` so snapshots land in the same cache directory, and a Windows
+monitor does not automatically read snapshots written inside WSL.
 
 ### Multiple OpenRouter accounts
 

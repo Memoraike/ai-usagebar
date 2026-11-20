@@ -427,8 +427,37 @@ function normalizeEntry(raw) {
     brand: clean(raw.brand, 64),
     // Wall-clock ms of the payload on screen; 0 when the report has none.
     fetchedAt: Date.parse(clean(raw.fetched_at, 64)) || 0,
+    incident: normalizeIncident(raw.incident),
     sections,
   };
+}
+
+// The colour the status page itself gives each status, using WCAG-AA text
+// tokens on light surfaces while keeping bright tones in dark mode.
+const INCIDENT_TONES = {
+  degraded_performance: "text-incident-yellow",
+  partial_outage: "text-incident-orange",
+  major_outage: "text-meter-red",
+  under_maintenance: "text-meter-blue",
+};
+
+/** Text colour class for a provider whose status page flags `incident`; "" when it flags nothing. */
+export function incidentTone(incident) {
+  if (!incident) return "";
+  return Object.hasOwn(INCIDENT_TONES, incident.severity) ? INCIDENT_TONES[incident.severity] : INCIDENT_TONES.degraded_performance;
+}
+
+function normalizeIncident(raw) {
+  if (!isPlainObject(raw)) return null;
+  const title = clean(raw.title, 200).trim();
+  if (!title) return null;
+  // An unknown status still means the page flagged something: show the mildest.
+  const status = clean(raw.severity, 32).trim().toLowerCase();
+  const severity = Object.hasOwn(INCIDENT_TONES, status) ? status : "degraded_performance";
+  // A link that is too long is dropped whole: cut short it would open somewhere else.
+  const rawUrl = clean(raw.url).trim();
+  const url = rawUrl.length <= 240 && /^https:\/\/[^\s]+$/i.test(rawUrl) ? rawUrl : "";
+  return { severity, title, url };
 }
 
 function normalizeResetCredits(raw) {
@@ -1034,6 +1063,7 @@ export function projectCards(payload, nowMs, locale) {
       errorDetail: entry.error || "",
       rows,
       warning,
+      incident: entry.incident || null,
       resetCredits: entry.resetCredits || null,
     });
   }
@@ -1206,14 +1236,21 @@ export function defaultStars(cards) {
 /**
  * Star or unstar a metric. Caps at two per provider; the extra click is a
  * no-op that returns an error the Customize row can show.
+ *
+ * A star whose row the card no longer has (Claude without a five-hour window,
+ * an Antigravity cadence the running product does not report) stays stored
+ * while there is room, so it is back when the row returns. It does not hold a
+ * slot against a new star: Customize lists only the card's rows, so nothing
+ * could unstar it.
+ * @param {string[]} [rowKeys] keys of the rows the card has now
  * @returns {{ stars: Record<string, string[]>, error: string }}
  */
-export function toggleStar(stars, providerId, key) {
+export function toggleStar(stars, providerId, key, rowKeys) {
   const id = clean(providerId, 180).trim();
   const metric = clean(key, 180).trim();
   const current = Object.assign({}, stars && typeof stars === "object" ? stars : {});
   if (!id || !metric) return { stars: current, error: "" };
-  const list = Array.isArray(current[id]) ? current[id].slice() : [];
+  let list = Array.isArray(current[id]) ? current[id].slice() : [];
   const idx = list.indexOf(metric);
   if (idx >= 0) {
     list.splice(idx, 1);
@@ -1222,6 +1259,9 @@ export function toggleStar(stars, providerId, key) {
     // unlike a provider that never had an entry.
     current[id] = list;
     return { stars: current, error: "" };
+  }
+  if (list.length >= MAX_STARS_PER_PROVIDER && Array.isArray(rowKeys)) {
+    list = list.filter((stored) => rowKeys.indexOf(stored) >= 0);
   }
   if (list.length >= MAX_STARS_PER_PROVIDER) {
     return { stars: current, error: "Up to 2 stars per provider" };
@@ -1457,6 +1497,35 @@ export function activeAccountTab(cards, layout, providerId, primary) {
   const fallback = String(primary || "");
   if (fallback !== "" && ids.indexOf(fallback) >= 0) return fallback;
   return ids[0];
+}
+
+/**
+ * Display name for a provider group header: the catalog's name when present,
+ * otherwise the first card's title with any `" · <account>"` suffix stripped
+ * (so grouped `[[custom]]` sources like `custom:gemini@personal` titled
+ * `"Gemini · personal"` show `"Gemini"` as the category header).
+ * @param {{ id: string, cards: import("./lib/types").Card[] }} group
+ * @param {import("./lib/types").ProviderCatalogRow[]} [providers]
+ * @returns {string}
+ */
+export function groupDisplayName(group, providers) {
+  const fromCatalog = Array.isArray(providers)
+    ? providers.find((provider) => provider && provider.id === group.id)?.name
+    : undefined;
+  if (fromCatalog) return fromCatalog;
+  const first = Array.isArray(group?.cards) ? group.cards[0] : null;
+  const title = String((first && first.title) || "");
+  const id = String((first && first.id) || "");
+  const at = id.indexOf("@");
+  if (at >= 0) {
+    const suffix = id.slice(at + 1).trim();
+    const tail = ` · ${suffix}`;
+    if (suffix && title.endsWith(tail)) {
+      const base = title.slice(0, -tail.length).trim();
+      if (base) return base;
+    }
+  }
+  return title;
 }
 
 /**

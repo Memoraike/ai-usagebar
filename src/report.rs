@@ -77,6 +77,11 @@ struct Entry {
     /// on the user (#356). Absent when none are, and whenever the opt-in
     /// context monitor is off; the readable form is an `"Activity"` row.
     activity: Option<SessionActivity>,
+    /// What the provider's official status page flags as abnormal. Absent
+    /// when the page flags nothing, when it could not be reached, when
+    /// `[ui] provider_status = false`, and for every provider without a
+    /// checked status source.
+    incident: Option<crate::incident::IncidentBanner>,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +90,7 @@ enum ReportTarget {
     AntigravityAccount(TabId, Box<crate::antigravity::statusline::AccountSession>),
 }
 
+#[cfg(test)]
 fn report_target_id(target: &ReportTarget) -> String {
     match target {
         ReportTarget::Tab(tab) => tab_id(tab),
@@ -113,6 +119,48 @@ fn expand_antigravity_tabs(
     targets
 }
 
+fn report_target_id_with_config(config: &Config, target: &ReportTarget) -> String {
+    match target {
+        ReportTarget::Tab(tab) => tab_report_id(config, tab),
+        ReportTarget::AntigravityAccount(_, account) => {
+            format!("antigravity@{}", account.id_suffix)
+        }
+    }
+}
+
+fn report_targets_matching_with_config(
+    config: &Config,
+    targets: &[ReportTarget],
+    entry_id: &str,
+) -> Vec<ReportTarget> {
+    targets
+        .iter()
+        .filter(|target| report_target_id_with_config(config, target) == entry_id)
+        .cloned()
+        .collect()
+}
+
+fn report_targets_for_filter_with_config(
+    config: &Config,
+    targets: &[ReportTarget],
+    provider: &str,
+    account: Option<&str>,
+) -> Vec<ReportTarget> {
+    let exact = account.map(|label| format!("{provider}@{label}"));
+    targets
+        .iter()
+        .filter(|target| {
+            let id = report_target_id_with_config(config, target);
+            exact.as_ref().map_or_else(
+                || id == provider || id.starts_with(&format!("{provider}@")),
+                |wanted| id == *wanted,
+            )
+        })
+        .cloned()
+        .collect()
+}
+
+#[cfg(test)]
 fn report_targets_matching(targets: &[ReportTarget], entry_id: &str) -> Vec<ReportTarget> {
     targets
         .iter()
@@ -121,6 +169,7 @@ fn report_targets_matching(targets: &[ReportTarget], entry_id: &str) -> Vec<Repo
         .collect()
 }
 
+#[cfg(test)]
 fn report_targets_for_filter(
     targets: &[ReportTarget],
     provider: &str,
@@ -301,7 +350,8 @@ async fn collect_filtered_json_with(
     } else {
         Vec::new()
     };
-    let targets = report_targets_for_filter(
+    let targets = report_targets_for_filter_with_config(
+        &config,
         &expand_antigravity_tabs(&tabs, &accounts),
         provider,
         account,
@@ -349,7 +399,11 @@ pub async fn collect_entry_json(entry_id: &str) -> std::result::Result<String, S
     } else {
         Vec::new()
     };
-    let targets = report_targets_matching(&expand_antigravity_tabs(&tabs, &accounts), entry_id);
+    let targets = report_targets_matching_with_config(
+        &config,
+        &expand_antigravity_tabs(&tabs, &accounts),
+        entry_id,
+    );
     if targets.is_empty() {
         return Err(format!("no enabled provider matches {entry_id}"));
     }
@@ -416,12 +470,16 @@ async fn collect_report_targets_for(
     targets: &[ReportTarget],
     freshness: Freshness,
 ) -> Vec<Entry> {
-    // Sequential on purpose: several of these share a per-vendor cache lock,
-    // and firing every account at Anthropic at once is a good way to get
-    // rate-limited for no gain on a handful of entries.
-    let mut entries = Vec::with_capacity(targets.len());
-    for target in targets {
-        entries.push(entry_for_report_target(client, config, target, freshness).await);
+    // The status pages are asked while the usage readings are taken, not
+    // after them and not one after another: a report waits for the slower of
+    // the two, and status pages that do not answer cost it one timeout
+    // between them, however many providers have one.
+    let (mut entries, statuses) = tokio::join!(
+        usage_entries_for(client, config, targets, freshness),
+        provider_statuses_for(client, config, targets, freshness),
+    );
+    for (entry, status) in entries.iter_mut().zip(statuses) {
+        entry.incident = status;
     }
     // #356: what each Claude account's live sessions are doing, ahead of the
     // #255 session list. Both are best-effort local reads: nothing to read adds
@@ -434,6 +492,60 @@ async fn collect_report_targets_for(
     entries
 }
 
+async fn usage_entries_for(
+    client: &reqwest::Client,
+    config: &Config,
+    targets: &[ReportTarget],
+    freshness: Freshness,
+) -> Vec<Entry> {
+    // Sequential on purpose: several of these share a per-vendor cache lock,
+    // and firing every account at Anthropic at once is a good way to get
+    // rate-limited for no gain on a handful of entries.
+    let mut entries = Vec::with_capacity(targets.len());
+    for target in targets {
+        entries.push(entry_for_report_target(client, config, target, freshness).await);
+    }
+    entries
+}
+
+/// Whether this report contacts status pages at all: not with
+/// `[ui] provider_status = false`, and not for a wire-only read, which checks
+/// a key the user just typed and whose answer no one reads a status off.
+fn asks_provider_status(config: &Config, freshness: Freshness) -> bool {
+    config.ui.provider_status() && freshness != Freshness::Wire
+}
+
+/// What each target's status page flags, in target order: `None` where the
+/// page flags nothing, could not be read, or the target has no status source.
+/// Every page is asked at once; [`crate::incident`] lets targets that share a
+/// page share one request.
+async fn provider_statuses_for(
+    client: &reqwest::Client,
+    config: &Config,
+    targets: &[ReportTarget],
+    freshness: Freshness,
+) -> Vec<Option<crate::incident::IncidentBanner>> {
+    let mut statuses = vec![None; targets.len()];
+    if !asks_provider_status(config, freshness) {
+        return statuses;
+    }
+    let mut pending = tokio::task::JoinSet::new();
+    for (index, target) in targets.iter().enumerate() {
+        let ReportTarget::Tab(tab) = target else {
+            continue;
+        };
+        let (client, tab) = (client.clone(), tab.clone());
+        pending.spawn(async move { (index, crate::incident::fetch_for_tab(&client, &tab).await) });
+    }
+    while let Some(asked) = pending.join_next().await {
+        // A task that panicked leaves its target unmarked, like any failure.
+        if let Ok((index, status)) = asked {
+            statuses[index] = status;
+        }
+    }
+    statuses
+}
+
 async fn entry_for_report_target(
     client: &reqwest::Client,
     config: &Config,
@@ -443,7 +555,20 @@ async fn entry_for_report_target(
     match target {
         ReportTarget::Tab(tab) => entry_for(client, config, tab, freshness).await,
         ReportTarget::AntigravityAccount(tab, account) => {
-            entry_from_antigravity_account(tab, account, Utc::now())
+            let live = match crate::cache::Cache::for_vendor("antigravity") {
+                Ok(cache) => crate::antigravity::fetch::fetch_account_snapshot(
+                    client,
+                    &cache,
+                    freshness.ttl(),
+                    &account.snapshot.account,
+                    config.antigravity.agy_binary.as_deref(),
+                    config.antigravity.ide_language_server,
+                )
+                .await
+                .ok(),
+                Err(_) => None,
+            };
+            entry_from_antigravity_reading(tab, account, live.as_ref(), Utc::now())
         }
     }
 }
@@ -494,10 +619,27 @@ fn entry_from_state_with_config(
     now: chrono::DateTime<Utc>,
 ) -> Entry {
     let mut entry = entry_from_state(tab, state, now);
-    if let TabSource::Custom { id, .. } = &tab.source {
-        entry.brand = config
-            .custom_by_id(id)
-            .and_then(|provider| provider.brand.clone());
+    // `[anthropic] default_label` names the unnamed Claude account in
+    // `usage --json` (`display_name`) so frontends agree with the TUI.
+    // Display only: `id` and `name` stay the stable selectors.
+    if tab.account.is_none()
+        && !tab.desktop
+        && matches!(
+            tab.source,
+            TabSource::Builtin(crate::vendor::VendorId::Anthropic)
+        )
+        && let Some(label) = config.anthropic.resolved_default_label()
+    {
+        entry.display_name = format_tab_name(
+            &TabId::account(&label),
+            crate::vendor::VendorId::Anthropic.display_name(),
+        );
+    }
+    if let TabSource::Custom { id, .. } = &tab.source
+        && let Some(provider) = config.custom_by_id(id)
+    {
+        entry.id = provider.report_id();
+        entry.brand = provider.brand.clone();
     }
     entry
 }
@@ -550,6 +692,7 @@ fn entry_from_state(tab: &TabId, state: &TabState, now: chrono::DateTime<Utc>) -
         },
         reset_credits: reset_credits_for(state),
         activity: None,
+        incident: None,
     };
     // The error is already a first-class entry field. Do not duplicate the
     // TUI's interactive retry instructions as report data.
@@ -617,6 +760,35 @@ fn entry_from_state(tab: &TabId, state: &TabState, now: chrono::DateTime<Utc>) -
         }
     }
     entry
+}
+
+fn entry_from_antigravity_reading(
+    tab: &TabId,
+    account: &crate::antigravity::statusline::AccountSession,
+    live: Option<&crate::antigravity::fetch::FetchOutcome>,
+    now: DateTime<Utc>,
+) -> Entry {
+    // A status line can keep sending a zero weekly bucket after /quota has
+    // recorded usage. A fresh local RPC or identity-verified agy reading may
+    // replace it; Cloud Code's separate tracker cannot stand in for /quota.
+    if let Some(live) = live
+        && !live.stale
+        && matches!(
+            live.snapshot.source,
+            crate::usage::AntigravitySource::Local | crate::usage::AntigravitySource::Agy
+        )
+        && live.snapshot.account.strip_prefix("acct:") == Some(account.snapshot.account.as_str())
+    {
+        let mut refreshed = account.clone();
+        refreshed.snapshot = live.snapshot.clone();
+        refreshed.snapshot.account = account.snapshot.account.clone();
+        refreshed.updated_at = live
+            .cache_age
+            .and_then(|age| chrono::Duration::from_std(age).ok())
+            .map_or(now, |age| now - age);
+        return entry_from_antigravity_account(tab, &refreshed, now);
+    }
+    entry_from_antigravity_account(tab, account, now)
 }
 
 fn entry_from_antigravity_account(
@@ -943,6 +1115,15 @@ pub(crate) fn tab_id(tab: &TabId) -> String {
     }
 }
 
+fn tab_report_id(config: &Config, tab: &TabId) -> String {
+    if let TabSource::Custom { id, .. } = &tab.source
+        && let Some(provider) = config.custom_by_id(id)
+    {
+        return provider.report_id();
+    }
+    tab_id(tab)
+}
+
 fn tab_name(tab: &TabId) -> String {
     match &tab.source {
         TabSource::Builtin(vendor) => format_tab_name(tab, vendor.slug()),
@@ -1168,6 +1349,9 @@ fn json_rows(entries: &[Entry]) -> Vec<serde_json::Value> {
                     "waiting": activity.waiting,
                 });
             }
+            if let Some(incident) = &entry.incident {
+                row["incident"] = json!(incident);
+            }
             row
         })
         .collect()
@@ -1364,6 +1548,7 @@ mod tests {
             fetched_at: None,
             reset_credits: None,
             activity: None,
+            incident: None,
         }
     }
 
@@ -1486,6 +1671,228 @@ mod tests {
         assert_eq!(entry.display_name, "Antigravity · a***@example.com");
         assert_eq!(entry.fetched_at, Some(account.updated_at));
         assert!(!entry.display_name.contains("account0"));
+    }
+
+    fn antigravity_readings() -> (
+        crate::antigravity::statusline::AccountSession,
+        crate::antigravity::fetch::FetchOutcome,
+        DateTime<Utc>,
+    ) {
+        let now = DateTime::parse_from_rfc3339("2026-11-07T16:50:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let window = |pct, duration| crate::usage::UsageWindow {
+            utilization_pct: pct,
+            resets_at: Some(now + duration),
+            window_duration: duration,
+        };
+        let mut account = antigravity_account(0);
+        account.snapshot.account = crate::antigravity::account_hash("same@example.com");
+        account.snapshot.session = Some(window(25, chrono::Duration::hours(5)));
+        account.snapshot.weekly = Some(window(0, chrono::Duration::days(7)));
+        account.updated_at = now - chrono::Duration::seconds(10);
+        let mut snapshot = account.snapshot.clone();
+        snapshot.source = crate::usage::AntigravitySource::Local;
+        snapshot.account = format!("acct:{}", account.snapshot.account);
+        snapshot.session.as_mut().unwrap().utilization_pct = 28;
+        let weekly = snapshot.weekly.as_mut().unwrap();
+        weekly.utilization_pct = 23;
+        weekly.resets_at = Some(now + chrono::Duration::hours(153));
+        snapshot.model_pools.push(crate::usage::ModelPoolWindow {
+            name: "Gemini 4 Argon".into(),
+            window: window(0, chrono::Duration::days(7)),
+        });
+        let mut live = crate::antigravity::fetch::FetchOutcome::fresh(snapshot);
+        live.cache_age = Some(std::time::Duration::from_secs(5));
+        (account, live, now)
+    }
+
+    // Mutation captured: using the status-line entry unconditionally reports
+    // 0% weekly usage and omits Argon despite the same-account live quota.
+    #[test]
+    fn antigravity_live_quota_replaces_zero_weekly_in_the_report() {
+        let (account, live, now) = antigravity_readings();
+        let fetched_at = Some(now - chrono::Duration::seconds(5));
+        let entry = entry_from_antigravity_reading(
+            &TabId::vendor(VendorId::Antigravity),
+            &account,
+            Some(&live),
+            now,
+        );
+        let value: serde_json::Value =
+            serde_json::from_str(&render_json_entries(&[entry])).unwrap();
+        let entry = &value["entries"][0];
+        assert_eq!(entry["id"], format!("antigravity@{}", account.id_suffix));
+        assert_eq!(entry["display_name"], "Antigravity · a***@example.com");
+        assert_eq!(entry["fetched_at"], json!(fetched_at));
+        let metrics = entry["metrics"].as_array().unwrap();
+        assert_eq!(metrics[0]["percent"], 28);
+        assert_eq!(metrics[1]["percent"], 23);
+        assert_eq!(
+            metrics[1]["reset_at"],
+            json!(now + chrono::Duration::hours(153))
+        );
+        assert_eq!(metrics[2]["label"], "Gemini 4 Argon");
+        assert_eq!(metrics[2]["percent"], 0);
+    }
+
+    #[test]
+    fn antigravity_verified_agy_quota_replaces_zero_weekly_in_the_report() {
+        let (account, mut live, now) = antigravity_readings();
+        live.snapshot.source = crate::usage::AntigravitySource::Agy;
+        let entry = entry_from_antigravity_reading(
+            &TabId::vendor(VendorId::Antigravity),
+            &account,
+            Some(&live),
+            now,
+        );
+        let value: serde_json::Value =
+            serde_json::from_str(&render_json_entries(&[entry])).unwrap();
+        let metrics = value["entries"][0]["metrics"].as_array().unwrap();
+        assert_eq!(metrics[1]["percent"], 23);
+        assert_eq!(metrics[2]["label"], "Gemini 4 Argon");
+        assert_eq!(
+            value["entries"][0]["id"],
+            format!("antigravity@{}", account.id_suffix)
+        );
+    }
+
+    // Mutations captured: removing the account, source or freshness guard
+    // substitutes another account's quota, an unattributed remote reading,
+    // or a stale reading for the active session.
+    #[test]
+    fn antigravity_unverified_quota_keeps_the_statusline_report() {
+        let tab = TabId::vendor(VendorId::Antigravity);
+        let (account, original, now) = antigravity_readings();
+        let expected = render_json_entries(&[entry_from_antigravity_account(&tab, &account, now)]);
+        for rejected in ["account", "remote", "unverified_agy", "stale"] {
+            let mut live = original.clone();
+            let snapshot = &mut live.snapshot;
+            match rejected {
+                "account" => snapshot.account = "acct:other".into(),
+                "remote" => snapshot.source = crate::usage::AntigravitySource::Remote,
+                "unverified_agy" => {
+                    snapshot.source = crate::usage::AntigravitySource::Agy;
+                    snapshot.account = "acct:credential-fingerprint".into();
+                }
+                "stale" => live.stale = true,
+                _ => unreachable!(),
+            }
+            let entry = entry_from_antigravity_reading(&tab, &account, Some(&live), now);
+            assert_eq!(render_json_entries(&[entry]), expected, "{rejected}");
+        }
+        assert_eq!(
+            render_json_entries(&[entry_from_antigravity_reading(&tab, &account, None, now)]),
+            expected,
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    #[ignore = "reads the configured account and live Antigravity quota"]
+    async fn antigravity_live_account_report_matches_complete_quota() {
+        let config = Config::load().unwrap();
+        let client = crate::widget::run::http_client().unwrap();
+        let tab = TabId::vendor(VendorId::Antigravity);
+        let mut state = refresh_one(&client, &config, &tab, Freshness::Wire).await;
+        let TabState::Ready(ready) = &state else {
+            panic!("a working Antigravity quota source is required");
+        };
+        let crate::usage::VendorSnapshot::Antigravity(snapshot) = &ready.snapshot else {
+            unreachable!();
+        };
+        assert!(!ready.stale);
+        let (identity, cli_reference) =
+            match snapshot.source {
+                crate::usage::AntigravitySource::Local => (
+                    snapshot.account.strip_prefix("acct:").map(str::to_owned),
+                    None,
+                ),
+                crate::usage::AntigravitySource::Agy => {
+                    let raw = crate::antigravity::credential::read()
+                        .unwrap()
+                        .expect("the agy sign-in must identify its account");
+                    let token = crate::antigravity::credential::parse_keyring_blob(&raw).unwrap();
+                    let root = crate::cache::Cache::for_vendor("antigravity").unwrap();
+                    let cache =
+                        crate::cache::Cache::at(root.dir().join("agy").join(&token.fingerprint));
+                    let reading =
+                        crate::antigravity::fetch::fetch_snapshot_at(
+                            &client,
+                            &cache,
+                            std::time::Duration::from_secs(60),
+                            None,
+                            crate::antigravity::fetch::RemoteOverride {
+                                local_bases: Some(Vec::new()),
+                                agy: config.antigravity.agy_binary.as_ref().map_or(
+                                    crate::antigravity::agy::AgyCommand::Discover,
+                                    |path| crate::antigravity::agy::AgyCommand::At(path.clone()),
+                                ),
+                                ..Default::default()
+                            },
+                            Utc::now(),
+                        )
+                        .await
+                        .unwrap();
+                    assert!(!reading.stale);
+                    assert_eq!(
+                        reading.snapshot.source,
+                        crate::usage::AntigravitySource::Agy
+                    );
+                    (token.account_hash, Some(reading))
+                }
+                other => panic!("a local or agy quota source is required, got {other:?}"),
+            };
+        let identity = identity.expect("the complete quota must identify its account");
+        if let Some(reading) = cli_reference {
+            // The CLI's unused windows slide with the clock. Compare with
+            // the exact complete reading the consumer will use, rather than
+            // an independent default-cache refresh taken seconds earlier.
+            state = TabState::Ready(Box::new(crate::tui::app::ReadyTab {
+                snapshot: crate::usage::VendorSnapshot::Antigravity(reading.snapshot),
+                stale: false,
+                last_error: None,
+                fetched_at: Some(Utc::now()),
+                display: crate::balance::DisplayPrefs::default(),
+            }));
+        }
+        let accounts = crate::antigravity::statusline::active_accounts().unwrap();
+        let account = accounts
+            .iter()
+            .find(|account| identity == account.snapshot.account)
+            .expect("the quota source must match a running status-line account");
+        let expected: serde_json::Value =
+            serde_json::from_str(&render_json_entries(&[entry_from_state(
+                &tab,
+                &state,
+                Utc::now(),
+            )]))
+            .unwrap();
+        let actual: serde_json::Value = serde_json::from_str(
+            &collect_entry_json(&format!("antigravity@{}", account.id_suffix))
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        let readings = |document: &serde_json::Value| {
+            document["entries"][0]["metrics"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|metric| {
+                    json!({
+                        "label": metric["label"],
+                        "percent": metric["percent"],
+                        "reset_at": metric["reset_at"],
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(readings(&actual), readings(&expected));
+        println!(
+            "verified Antigravity account metrics: {}",
+            json!(readings(&actual))
+        );
     }
 
     #[test]
@@ -3857,5 +4264,169 @@ mod tests {
             !dir.path().join("history.json").exists(),
             "nothing is recorded without --priorities"
         );
+    }
+
+    #[test]
+    fn status_pages_are_not_asked_with_the_switch_off_or_for_a_key_check() {
+        let on = Config::default();
+        let mut off = Config::default();
+        off.ui.provider_status = Some(false);
+        assert!(asks_provider_status(&on, Freshness::Cached));
+        assert!(!asks_provider_status(&off, Freshness::Cached));
+        assert!(!asks_provider_status(&on, Freshness::Wire));
+    }
+
+    #[test]
+    fn json_rows_serializes_incident_when_present_and_omits_when_none() {
+        let mut with_incident = entry("anthropic", vec![]);
+        with_incident.incident = Some(crate::incident::IncidentBanner {
+            severity: "major_outage".into(),
+            title: "Claude API outage".into(),
+            url: "https://status.claude.com/".into(),
+        });
+        let without_incident = entry("openai", vec![]);
+        let rows = json_rows(&[with_incident, without_incident]);
+        assert_eq!(rows[0]["incident"]["severity"], "major_outage");
+        assert_eq!(rows[0]["incident"]["title"], "Claude API outage");
+        assert_eq!(rows[0]["incident"]["url"], "https://status.claude.com/");
+        assert!(rows[1].get("incident").is_none());
+    }
+}
+
+#[cfg(test)]
+mod default_label_report_tests {
+    use super::*;
+    use crate::vendor::VendorId;
+
+    fn failed() -> TabState {
+        TabState::Error {
+            message: "boom".into(),
+            plan: None,
+        }
+    }
+
+    #[test]
+    fn default_label_names_the_unnamed_claude_entry_on_the_report_path() {
+        let mut config = Config::default();
+        config.anthropic.default_label = Some("  home ".into());
+        let now = Utc::now();
+        let default = entry_from_state_with_config(
+            &config,
+            &TabId::vendor(VendorId::Anthropic),
+            &failed(),
+            now,
+        );
+        assert_eq!(default.display_name, "Claude · home");
+        // Selectors stay stable.
+        assert_eq!(default.id, "anthropic");
+        assert_eq!(default.name, "anthropic");
+        // A named account and another vendor are unaffected.
+        let named = entry_from_state_with_config(&config, &TabId::account("work"), &failed(), now);
+        assert_eq!(named.display_name, "Claude · work");
+        let cursor =
+            entry_from_state_with_config(&config, &TabId::vendor(VendorId::Cursor), &failed(), now);
+        assert_eq!(cursor.display_name, "Cursor");
+        // Unset keeps the plain vendor name.
+        let plain = entry_from_state_with_config(
+            &Config::default(),
+            &TabId::vendor(VendorId::Anthropic),
+            &failed(),
+            now,
+        );
+        assert_eq!(plain.display_name, "Claude");
+    }
+
+    #[test]
+    fn grouped_custom_sources_emit_account_qualified_report_ids_and_resolve_back() {
+        let config = Config {
+            custom: vec![
+                crate::config::CustomProviderConfig {
+                    id: "gem_personal".into(),
+                    name: "Gemini".into(),
+                    short_name: "gmp".into(),
+                    group: Some("gemini".into()),
+                    account: Some("personal".into()),
+                    enabled: true,
+                    url: "https://api.example.com/p".into(),
+                    api_key: Some("k1".into()),
+                    metrics: vec![crate::config::CustomMetricSpec {
+                        label: "Quota".into(),
+                        percent: Some("/pct".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                crate::config::CustomProviderConfig {
+                    id: "gem_work".into(),
+                    name: "Gemini".into(),
+                    short_name: "gmw".into(),
+                    group: Some("gemini".into()),
+                    account: Some("work".into()),
+                    enabled: true,
+                    url: "https://api.example.com/w".into(),
+                    api_key: Some("k2".into()),
+                    metrics: vec![crate::config::CustomMetricSpec {
+                        label: "Quota".into(),
+                        percent: Some("/pct".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                crate::config::CustomProviderConfig {
+                    id: "solo".into(),
+                    name: "Solo".into(),
+                    short_name: "slo".into(),
+                    enabled: true,
+                    url: "https://api.example.com/s".into(),
+                    api_key: Some("k3".into()),
+                    metrics: vec![crate::config::CustomMetricSpec {
+                        label: "Quota".into(),
+                        percent: Some("/pct".into()),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        config.validate().unwrap();
+
+        let tabs: Vec<TabId> = config.custom.iter().map(TabId::custom).collect();
+        let now = Utc::now();
+        let entries: Vec<Entry> = tabs
+            .iter()
+            .map(|tab| entry_from_state_with_config(&config, tab, &failed(), now))
+            .collect();
+        assert_eq!(entries[0].id, "custom:gemini@personal");
+        assert_eq!(entries[0].display_name, "Gemini · personal");
+        assert_eq!(entries[1].id, "custom:gemini@work");
+        assert_eq!(entries[1].display_name, "Gemini · work");
+        assert_eq!(entries[2].id, "custom:solo");
+        assert_eq!(entries[2].display_name, "Solo");
+
+        // Targeted refresh resolves `custom:gemini@work` back to the underlying `gem_work` source.
+        let targets = expand_antigravity_tabs(&tabs, &[]);
+        let matched = report_targets_matching_with_config(&config, &targets, "custom:gemini@work");
+        assert_eq!(matched.len(), 1);
+        assert!(matches!(
+            &matched[0],
+            ReportTarget::Tab(TabId {
+                source: TabSource::Custom { id, .. },
+                account: Some(acct),
+                ..
+            }) if id == "gem_work" && acct == "work"
+        ));
+
+        // Provider filter `custom:gemini` selects both grouped accounts.
+        let filtered =
+            report_targets_for_filter_with_config(&config, &targets, "custom:gemini", None);
+        assert_eq!(filtered.len(), 2);
+        let one = report_targets_for_filter_with_config(
+            &config,
+            &targets,
+            "custom:gemini",
+            Some("personal"),
+        );
+        assert_eq!(one.len(), 1);
     }
 }

@@ -42,6 +42,11 @@
 # Presentation of vendor tab navigation: sidebar (vertical box) | navbar (top strip) | none (hidden).
 # Default sidebar (falls back to navbar on narrow terminals).
 # vendor_box = "sidebar"
+# Colour a provider's name when its official status page flags one of its
+# components (Claude, Anthropic API, Codex, Cursor, GitHub Copilot). The check
+# is one unauthenticated GET per status page every 5 minutes; false turns it
+# off, and no status page is contacted. Default true.
+# provider_status = true
 
 # Custom providers: any HTTP endpoint that answers a GET with a JSON document,
 # authenticated with a static token. One [[custom]] table per provider; each
@@ -57,6 +62,8 @@
 # short_name = "myt"             # exactly 3 lowercase letters; unique across all vendors
 # brand = "deepseek"             # optional built-in slug for supported UIs;
 #                                # unset keeps the short_name tag
+# group = "gemini"               # optional service group slug (set together with `account`)
+# account = "personal"           # groups entries sharing `group` into account tabs (`custom:<group>@<account>`)
 # enabled = true
 # url = "https://api.example.com/v1/usage"  # https:// unless allow_http; no user:pass@
 # allow_http = false             # permit http:// (localhost / LAN only)
@@ -166,6 +173,14 @@ enabled = true
 # above — otherwise you get an extra tab for the ambient ~/.claude / Keychain
 # login. Default true; ignored when there are no named accounts.
 # show_default_account = false
+# Name the default (unnamed) Claude account so its tab and report row read
+# `Claude · home` the way a named account's does (TUI and `usage --json`
+# `display_name`, read by GNOME, KDE, Omarchy and the tray popovers; plain
+# `usage` keeps the machine `name` and the macOS menu bar does not apply it).
+# Display only: credentials, cache, ids and `--account` selection are unchanged.
+# One line, no control characters, and not equal to an [[anthropic.accounts]]
+# label. Unset or blank keeps `Claude`.
+# default_label = "home"
 # Where the Claude *Desktop app*'s saved accounts live, for `account switch`.
 # Defaults to the store claude-acc creates (https://github.com/ohmaseclaro/claude-acc);
 # unrelated to accounts_dir above, which is the `claude` CLI's own accounts.

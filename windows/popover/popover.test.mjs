@@ -4,6 +4,8 @@ import {
   accountSwitchFor,
   desktopPreparation,
   formatDuration,
+  groupDisplayName,
+  incidentTone,
   nextUpdateLabel,
   parseHostPayload,
   providerState,
@@ -1902,6 +1904,40 @@ assert.equal(resolvedTheme('system'), 'light');
   assert.equal(stripCommand({ ...seeded, showAs: 'sideways' }, cards).show_as, 'left');
 }
 
+// --- a star whose row the card no longer has does not hold a slot (#639) --
+
+{
+  // ARRANGE: first-launch stars on Session and Weekly, then a report without the
+  // five-hour window, so Customize has no Session row to unstar it from
+  const payload = parseHostPayload({
+    entries: [{
+      id: 'anthropic',
+      display_name: 'Claude',
+      sections: [
+        { type: 'metric', label: 'Weekly (7d)', percent: 19 },
+        { type: 'metric', label: 'Fable (7d)', percent: 7 },
+        { type: 'text', label: 'Extra usage', value: '$1' },
+      ],
+    }],
+  });
+  const rowKeys = projectCards(payload, 0)[0].rows.map(rowKey);
+  const stars = { anthropic: ['metric:Session (5h)', 'metric:Weekly (7d)'] };
+
+  // ACT
+  const added = toggleStar(stars, 'anthropic', 'metric:Fable (7d)', rowKeys);
+  const capped = toggleStar(added.stars, 'anthropic', 'text:Extra usage', rowKeys);
+  const roomy = toggleStar({ anthropic: ['metric:Session (5h)'] }, 'anthropic', 'metric:Weekly (7d)', rowKeys);
+
+  // ASSERT: the new star takes the absent row's slot; two present stars still
+  // cap; with room to spare the absent star stays for when its row returns
+  assert.equal(added.error, '');
+  assert.deepEqual(added.stars.anthropic, ['metric:Weekly (7d)', 'metric:Fable (7d)']);
+  assert.equal(capped.error, 'Up to 2 stars per provider');
+  assert.deepEqual(capped.stars, added.stars);
+  assert.equal(roomy.error, '');
+  assert.deepEqual(roomy.stars.anthropic, ['metric:Session (5h)', 'metric:Weekly (7d)']);
+}
+
 // --- stars for providers that arrive late, and stars taken off on purpose (#437) --
 
 {
@@ -2851,4 +2887,88 @@ console.log('ok');
   assert.equal(codex.action, 'device');
   assert.equal(codex.signInAccount, 'ChatGPT');
   assert.equal(codex.signInIssuer, 'OpenAI');
+}
+
+// --- active provider incident normalization & card projection ---------------
+{
+  const payload = parseHostPayload(JSON.stringify({
+    entries: [
+      {
+        id: 'anthropic',
+        display_name: 'Claude',
+        short_name: 'cld',
+        status: 'ready',
+        incident: {
+          severity: 'major_outage',
+          title: 'Claude API outage',
+          url: 'https://status.claude.com/',
+        },
+        sections: [],
+      },
+      {
+        id: 'openai',
+        display_name: 'Codex',
+        short_name: 'oai',
+        status: 'ready',
+        incident: {
+          severity: 'something_new',
+          title: 'Elevated latency',
+          url: 'http://insecure.example/bad',
+        },
+        sections: [],
+      },
+    ],
+  }));
+  assert.deepEqual(payload.entries[0].incident, {
+    severity: 'major_outage',
+    title: 'Claude API outage',
+    url: 'https://status.claude.com/',
+  });
+  assert.deepEqual(payload.entries[1].incident, {
+    severity: 'degraded_performance',
+    title: 'Elevated latency',
+    url: '',
+  });
+  const cards = projectCards(payload, 0, 'en');
+  assert.deepEqual(cards[0].incident, payload.entries[0].incident);
+  assert.deepEqual(cards[1].incident, payload.entries[1].incident);
+  assert.equal(incidentTone(null), '');
+  assert.deepEqual(
+    ['degraded_performance', 'partial_outage', 'major_outage', 'under_maintenance'].map((severity) => incidentTone({ severity })),
+    ['text-incident-yellow', 'text-incident-orange', 'text-meter-red', 'text-meter-blue'],
+  );
+  // ASSERT: a name every object inherits is not a status: it reads as the mildest, like any unknown one.
+  assert.equal(incidentTone({ severity: 'constructor' }), 'text-incident-yellow');
+  const incidentOf = (incident) => parseHostPayload(JSON.stringify({
+    entries: [{ id: 'anthropic', display_name: 'Claude', status: 'ready', incident, sections: [] }],
+  })).entries[0].incident;
+  assert.equal(incidentOf({ severity: 'constructor', title: 'x', url: '' }).severity, 'degraded_performance');
+  // ASSERT: a link past the limit is dropped whole, never cut to a different address.
+  const longLink = `https://stspg.io/${'a'.repeat(300)}`;
+  assert.equal(incidentOf({ severity: 'major_outage', title: 'x', url: longLink }).url, '');
+  assert.equal(incidentOf({ severity: 'major_outage', title: 'x', url: 'https://stspg.io/abc' }).url, 'https://stspg.io/abc');
+}
+
+// Grouped [[custom]] sources (`custom:<group>@<account>`) collapse into one
+// provider category with account tabs and a clean header title (#592).
+{
+  const payload = parseHostPayload(JSON.stringify({
+    entries: [
+      { id: 'custom:gemini@personal', display_name: 'Gemini · personal', status: 'ready', sections: [] },
+      { id: 'custom:gemini@work', display_name: 'Gemini · work', status: 'ready', sections: [] },
+      { id: 'custom:solo', display_name: 'Solo', status: 'ready', sections: [] },
+    ],
+  }));
+  const cards = projectCards(payload, 0, 'en');
+  const groups = providerGroups(cards);
+  assert.equal(groups.length, 2);
+  assert.equal(groups[0].id, 'custom:gemini');
+  assert.equal(groups[0].cards.length, 2);
+  const header = groupDisplayName(groups[0], payload.providers);
+  assert.equal(header, 'Gemini');
+  assert.deepEqual(
+    groups[0].cards.map((card) => accountLabel(card, header, 'en')),
+    ['personal', 'work'],
+  );
+  assert.equal(groupDisplayName(groups[1], payload.providers), 'Solo');
 }
