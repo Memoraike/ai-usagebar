@@ -612,6 +612,25 @@ missing resets (`—`). The current usage-history response is not quota data
 and is rejected. Live balance snapshots have no activity cost, so `{oll_cost}`
 is `—`. See [ollama-setup.md](ollama-setup.md).
 
+## MartLLM
+
+`{ull_balance}` is available prepaid USD, `{ull_total}` is the full wallet
+balance, and `{ull_held}` is the amount set aside for in-flight requests.
+No quota percentage or reset is reported. The vendor short name is `ull`.
+
+## Experiential Labs
+
+`{explabs_balance}` is the prepaid USD wallet balance (negative when
+overdrawn). `{explabs_pct}` and `{explabs_reset}` describe the reported
+daily allowance and are empty when unavailable. The default bar shows its
+percentage when available, otherwise the wallet balance. The vendor short
+name is `xpl`.
+
+## Fireworks
+
+`{fw_monthly_cost}` is the rated USD cost month-to-date (UTC). There is no
+balance, quota percentage, or reset. The vendor short name is `fwk`.
+
 ## Lyceum
 
 `{lyceum_balance}`, `{lyceum_used}`, and `{lyceum_remaining}` are the USD

@@ -144,9 +144,9 @@ impl Default for RemoteOverride<'_> {
 }
 
 /// One probe target: the listener's base URL and, when it came from
-/// discovery, the process that owns it. A `missing CSRF` answer spares only
-/// the *same process's* remaining listeners, so the pid is what keeps a
-/// second Antigravity product's ports reachable.
+/// discovery, the process that owns it. A `missing CSRF` answer spares the
+/// *same process's* remaining listeners and can supersede an ambiguous 401
+/// from one of its auxiliary listeners.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Candidate {
     /// Normalized `scheme://authority` URL the RPC paths are appended to.
@@ -484,6 +484,20 @@ fn remote_fallback_reason(error: &AppError) -> Option<RemoteFallbackReason> {
     }
 }
 
+/// A failure can be superseded only if it was a bare 401, sent without a
+/// discovered CSRF token to a loopback listener with a known owner.
+struct ProbeError {
+    auxiliary_401_pid: Option<u32>,
+    error: AppError,
+}
+
+struct ProbePlan {
+    candidates: Vec<Candidate>,
+    // A configured address keeps its precedence even if discovery saw it
+    // too, associated it with a PID, and deduplicated the discovered entry.
+    explicit_base: Option<String>,
+}
+
 /// Walk every candidate language server until one identifies itself. A machine
 /// can host more than one — the desktop app, the IDE and an interactive `agy`
 /// session each run their own — and only some of them are signed in.
@@ -499,16 +513,23 @@ async fn open_session(
     bases: Option<&[Candidate]>,
     ide_language_server: bool,
 ) -> Result<Session> {
-    let candidates = bases.map_or_else(
+    let plan = bases.map_or_else(
         || candidate_bases(ide_language_server),
-        <[Candidate]>::to_vec,
+        |bases| ProbePlan {
+            candidates: bases.to_vec(),
+            explicit_base: None,
+        },
     );
-    let candidates: Vec<Candidate> = candidates.into_iter().filter(|c| !c.ide).collect();
+    probe_session(client, plan).await
+}
+
+async fn probe_session(client: &reqwest::Client, plan: ProbePlan) -> Result<Session> {
+    let candidates: Vec<Candidate> = plan.candidates.into_iter().filter(|c| !c.ide).collect();
     if candidates.is_empty() {
         return Err(no_local_server());
     }
 
-    let mut errors = Vec::new();
+    let mut errors: Vec<ProbeError> = Vec::new();
     // Products already proved unusable. Skipping *their* remaining ports —
     // not the whole list — is what keeps a second product's RPC listener
     // reachable: the candidates are flattened rank by rank, so the port after
@@ -529,19 +550,39 @@ async fn open_session(
                 });
             }
             Err(e) => {
-                // agy exposes no token-discovery route and requires CSRF. Once
-                // confirmed, probing this process's other ports only triggers
-                // the same rejection or spurious Go TLS handshake error logs.
-                if is_missing_csrf(&e)
-                    && let Some(pid) = candidate.pid
-                {
-                    blocked_pids.insert(pid);
+                // `agy` — and Antigravity 2.0 when authenticated UI bootstrap
+                // omits `csrfToken` — require a CSRF token we cannot discover.
+                // The configured endpoint never participates in error
+                // supersession, even if discovery attributed its port to a
+                // known PID. It can still spare that PID's remaining probes.
+                let sibling_pid = candidate
+                    .pid
+                    .filter(|_| plan.explicit_base.as_deref() != Some(candidate.base.as_str()));
+                if is_missing_csrf(&e) {
+                    if let Some(pid) = candidate.pid {
+                        blocked_pids.insert(pid);
+                    }
+                    if csrf.is_none()
+                        && let Some(pid) = sibling_pid
+                    {
+                        errors.retain(|entry| entry.auxiliary_401_pid != Some(pid));
+                    }
                 }
-                errors.push(e);
+                let auxiliary_401_pid = sibling_pid.filter(|_| {
+                    csrf.is_none()
+                        && matches!(&e, AppError::Http { status: 401, body }
+                            if body.trim_ascii().eq_ignore_ascii_case("unauthorized"))
+                });
+                errors.push(ProbeError {
+                    auxiliary_401_pid,
+                    error: e,
+                });
             }
         }
     }
-    Err(select_probe_error(errors))
+    Err(select_probe_error(
+        errors.into_iter().map(|entry| entry.error),
+    ))
 }
 
 /// Which failure to report when no candidate answered.
@@ -560,7 +601,7 @@ async fn open_session(
 /// tie-breaking — see [`is_tls_echo`]. Being an `Http`, it is not transient, so
 /// letting it stand as "the last failure" turns a product that simply is not
 /// serving RPC into a visible error about a protocol the user never chose.
-fn select_probe_error(errors: Vec<AppError>) -> AppError {
+fn select_probe_error(errors: impl IntoIterator<Item = AppError>) -> AppError {
     let mut actionable = None;
     let mut missing_csrf = None;
     let mut last = None;
@@ -1319,7 +1360,7 @@ fn parse_reset(value: &serde_json::Value, field: &str) -> Result<Option<DateTime
 /// Base URLs worth probing, most specific first. With `ide_language_server`
 /// false, listeners owned by the Antigravity IDE's language server are marked
 /// so [`open_session`] skips them (#405).
-fn candidate_bases(ide_language_server: bool) -> Vec<Candidate> {
+fn candidate_bases(ide_language_server: bool) -> ProbePlan {
     let discovered = discover_ls_ports();
     // Identifying the IDE's listeners costs an extra lookup per pid, so it
     // runs only when they are actually unwanted.
@@ -1342,16 +1383,17 @@ fn candidate_bases_with(
     override_addr: Option<&str>,
     discovered: Vec<(u32, u16)>,
     ide_pids: &std::collections::HashSet<u32>,
-) -> Vec<Candidate> {
+) -> ProbePlan {
     let mut candidates = Vec::new();
-    if let Some(base) = override_addr.and_then(normalize_base) {
+    let explicit_base = override_addr.and_then(normalize_base);
+    if let Some(base) = &explicit_base {
         // An override that names a port discovery also saw belongs to that
         // process: its missing-CSRF answer must spare the process's sibling
         // listeners too. It is never marked as the IDE's — an explicit
         // address is the user's target and stays a candidate regardless.
-        let pid = base_port(&base).and_then(|port| unique_owner(&discovered, port));
+        let pid = base_port(base).and_then(|port| unique_owner(&discovered, port));
         candidates.push(Candidate {
-            base,
+            base: base.clone(),
             pid,
             ide: false,
         });
@@ -1373,7 +1415,10 @@ fn candidate_bases_with(
         }
     }
 
-    candidates
+    ProbePlan {
+        candidates,
+        explicit_base,
+    }
 }
 
 /// Does this executable belong to the Antigravity IDE rather than the
@@ -2833,7 +2878,7 @@ mod tests {
             ide: false,
         };
         assert_eq!(
-            candidate_bases_with(Some("127.0.0.1:1234"), vec![(10, 5678)], &no_ide()),
+            candidate_bases_with(Some("127.0.0.1:1234"), vec![(10, 5678)], &no_ide()).candidates,
             vec![
                 candidate("http://127.0.0.1:1234", None),
                 candidate("http://127.0.0.1:5678", Some(10)),
@@ -2841,7 +2886,7 @@ mod tests {
         );
         // Trailing slashes are trimmed.
         assert_eq!(
-            candidate_bases_with(Some("127.0.0.1:1234/"), vec![(10, 5678)], &no_ide()),
+            candidate_bases_with(Some("127.0.0.1:1234/"), vec![(10, 5678)], &no_ide()).candidates,
             vec![
                 candidate("http://127.0.0.1:1234", None),
                 candidate("http://127.0.0.1:5678", Some(10)),
@@ -2850,17 +2895,17 @@ mod tests {
         // Duplicate base URL is omitted — and the override inherits the pid of
         // the process discovery saw on that port.
         assert_eq!(
-            candidate_bases_with(Some("127.0.0.1:5678"), vec![(10, 5678)], &no_ide()),
+            candidate_bases_with(Some("127.0.0.1:5678"), vec![(10, 5678)], &no_ide()).candidates,
             vec![candidate("http://127.0.0.1:5678", Some(10))]
         );
         // Duplicate discovered ports are omitted.
         assert_eq!(
-            candidate_bases_with(None, vec![(10, 5678), (10, 5678)], &no_ide()),
+            candidate_bases_with(None, vec![(10, 5678), (10, 5678)], &no_ide()).candidates,
             vec![candidate("http://127.0.0.1:5678", Some(10))]
         );
         // An address that already carries a scheme is left alone.
         assert_eq!(
-            candidate_bases_with(Some("https://host:9"), vec![], &no_ide()),
+            candidate_bases_with(Some("https://host:9"), vec![], &no_ide()).candidates,
             vec![candidate("https://host:9", None)]
         );
     }
@@ -3082,7 +3127,7 @@ mod tests {
     #[test]
     fn every_discovered_port_is_probed_in_order() {
         assert_eq!(
-            candidate_bases_with(None, vec![(10, 33875), (10, 37435)], &no_ide()),
+            candidate_bases_with(None, vec![(10, 33875), (10, 37435)], &no_ide()).candidates,
             vec![
                 Candidate {
                     base: "http://127.0.0.1:33875".to_string(),
@@ -3104,8 +3149,16 @@ mod tests {
     /// Antigravity or set ANTIGRAVITY_LS_ADDRESS" error instead.
     #[test]
     fn empty_discovery_yields_no_candidates() {
-        assert!(candidate_bases_with(None, vec![], &no_ide()).is_empty());
-        assert!(candidate_bases_with(Some(""), vec![], &no_ide()).is_empty());
+        assert!(
+            candidate_bases_with(None, vec![], &no_ide())
+                .candidates
+                .is_empty()
+        );
+        assert!(
+            candidate_bases_with(Some(""), vec![], &no_ide())
+                .candidates
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3344,7 +3397,7 @@ mod tests {
     fn an_override_with_no_authority_is_dropped_not_probed() {
         for junk in ["/", "///", "http://", "https://", "  /  "] {
             assert_eq!(
-                candidate_bases_with(Some(junk), vec![(10, 4242)], &no_ide()),
+                candidate_bases_with(Some(junk), vec![(10, 4242)], &no_ide()).candidates,
                 vec![Candidate {
                     base: "http://127.0.0.1:4242".to_string(),
                     pid: Some(10),
@@ -3353,7 +3406,11 @@ mod tests {
                 "{junk:?} should not survive as a candidate"
             );
         }
-        assert!(candidate_bases_with(Some("/"), vec![], &no_ide()).is_empty());
+        assert!(
+            candidate_bases_with(Some("/"), vec![], &no_ide())
+                .candidates
+                .is_empty()
+        );
     }
 
     #[test]
@@ -3484,6 +3541,8 @@ mod tests {
             r#"Command::new("lsof")"#,
             r#"Command::new("ps")"#,
             r#"Command::new("open")"#,
+            r#"command_without_vendor_secrets("open")"#,
+            r#"let program = "open";"#,
             r#"Command::new("osascript")"#,
             r#"do script \"bash "#,
         ] {
@@ -3492,7 +3551,8 @@ mod tests {
         for pinned in [
             r#"Command::new("/usr/sbin/lsof")"#,
             r#"Command::new("/bin/ps")"#,
-            r#"Command::new("/usr/bin/open")"#,
+            r#"command_without_vendor_secrets("/usr/bin/open")"#,
+            r#"let program = "/usr/bin/open";"#,
             r#"Command::new("/usr/bin/osascript")"#,
             r#"do script \"/bin/bash "#,
         ] {
@@ -3555,7 +3615,7 @@ mod tests {
     #[test]
     fn blank_override_falls_through_to_discovery() {
         assert_eq!(
-            candidate_bases_with(Some("   "), vec![(10, 4242)], &no_ide()),
+            candidate_bases_with(Some("   "), vec![(10, 4242)], &no_ide()).candidates,
             vec![Candidate {
                 base: "http://127.0.0.1:4242".to_string(),
                 pid: Some(10),
@@ -3613,12 +3673,14 @@ mod tests {
     fn ide_owned_listeners_are_marked_but_an_explicit_override_is_not() {
         let ide: std::collections::HashSet<u32> = [10].into_iter().collect();
 
-        let candidates = candidate_bases_with(None, vec![(10, 40001), (20, 50001)], &ide);
+        let candidates =
+            candidate_bases_with(None, vec![(10, 40001), (20, 50001)], &ide).candidates;
         assert_eq!(candidates.len(), 2);
         assert!(candidates[0].ide, "pid 10 is the IDE's language server");
         assert!(!candidates[1].ide);
 
-        let candidates = candidate_bases_with(Some("127.0.0.1:40001"), vec![(10, 40001)], &ide);
+        let candidates =
+            candidate_bases_with(Some("127.0.0.1:40001"), vec![(10, 40001)], &ide).candidates;
         assert_eq!(
             candidates,
             vec![Candidate {
@@ -4220,6 +4282,360 @@ mod tests {
         assert_eq!(outcome.snapshot.plan, "Pro");
     }
 
+    /// Antigravity 2.0's `language_server` (`hub-2.34.0`) can bind an
+    /// auxiliary loopback HTTP listener on a higher ephemeral port than its
+    /// `LanguageServerService` listener, answering plain `401 unauthorized\n`
+    /// while its RPC listener serves an empty `csrfToken` (authenticated UI
+    /// bootstrap) and answers `unauthenticated: missing CSRF token`. Because
+    /// both listeners belong to the same process, the auxiliary `401` must not
+    /// outrank the process's own missing-CSRF verdict and block the fallback.
+    #[tokio::test]
+    async fn same_process_auxiliary_401_does_not_mask_its_missing_csrf_fallback() {
+        let mut aux = mockito::Server::new_async().await;
+        let mut rpc = mockito::Server::new_async().await;
+        let mut tls = mockito::Server::new_async().await;
+        let eps = endpoints(&rpc);
+        let status_path = format!("/{STATUS_RPC}");
+
+        let aux_root = aux
+            .mock("GET", "/")
+            .with_status(401)
+            .with_body("unauthorized\n")
+            .expect(1)
+            .create_async()
+            .await;
+        let aux_status = aux
+            .mock("POST", status_path.as_str())
+            .with_status(401)
+            .with_body("unauthorized\n")
+            .expect(1)
+            .create_async()
+            .await;
+
+        let rpc_root = rpc
+            .mock("GET", "/")
+            .with_status(200)
+            .with_body(r#"<html><script>{"csrfToken":""}</script></html>"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let rpc_status = rpc
+            .mock("POST", status_path.as_str())
+            .with_status(401)
+            .with_body(
+                r#"{"code":"unauthenticated","message":"unauthenticated: missing CSRF token"}"#,
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let quota = quota_mock(&mut rpc, "KEYRING-AT")
+            .expect(1)
+            .create_async()
+            .await;
+        let plan = rpc
+            .mock("POST", "/daily/plan")
+            .match_header("authorization", "Bearer KEYRING-AT")
+            .with_status(200)
+            .with_body(r#"{"currentTier":{"name":"google_ai_pro"}}"#)
+            .expect(1)
+            .create_async()
+            .await;
+
+        // Same process's remaining TLS listener is still spared once RPC
+        // confirms missing CSRF.
+        let tls_root = tls.mock("GET", "/").expect(0).create_async().await;
+        let tls_status = tls
+            .mock("POST", status_path.as_str())
+            .expect(0)
+            .create_async()
+            .await;
+
+        let blob = keyring_blob(VALID, true);
+        let (_td, cache) = fixture();
+
+        let outcome = run(
+            &cache,
+            RemoteOverride {
+                credential: SavedCredential::Blob(&blob),
+                endpoints: Some(&eps),
+                local_bases: Some(vec![
+                    Candidate {
+                        base: aux.url(),
+                        pid: Some(9539),
+                        ide: false,
+                    },
+                    Candidate {
+                        base: rpc.url(),
+                        pid: Some(9539),
+                        ide: false,
+                    },
+                    Candidate {
+                        base: tls.url(),
+                        pid: Some(9539),
+                        ide: false,
+                    },
+                ]),
+                ..Default::default()
+            },
+            Duration::ZERO,
+        )
+        .await
+        .expect("same-process auxiliary 401 must not block the fallback");
+
+        aux_root.assert_async().await;
+        aux_status.assert_async().await;
+        rpc_root.assert_async().await;
+        rpc_status.assert_async().await;
+        tls_root.assert_async().await;
+        tls_status.assert_async().await;
+        quota.assert_async().await;
+        plan.assert_async().await;
+        assert_eq!(outcome.snapshot.source, AntigravitySource::Remote);
+    }
+
+    /// Superseding earlier sibling-port errors is scoped strictly to the same
+    /// pid: an actionable auth rejection from a *different* process still
+    /// outranks missing-CSRF and prevents remote fallback (#405, #500).
+    #[tokio::test]
+    async fn missing_csrf_only_supersedes_errors_from_the_same_process() {
+        let mut aux = mockito::Server::new_async().await;
+        let mut signed_out = mockito::Server::new_async().await;
+        let mut rpc = mockito::Server::new_async().await;
+        let eps = endpoints(&rpc);
+        let status_path = format!("/{STATUS_RPC}");
+
+        let aux_root = aux
+            .mock("GET", "/")
+            .with_status(401)
+            .with_body("unauthorized\n")
+            .expect(1)
+            .create_async()
+            .await;
+        let aux_status = aux
+            .mock("POST", status_path.as_str())
+            .with_status(401)
+            .with_body("unauthorized\n")
+            .expect(1)
+            .create_async()
+            .await;
+
+        let signed_out_root = signed_out
+            .mock("GET", "/")
+            .with_status(404)
+            .expect(1)
+            .create_async()
+            .await;
+        let signed_out_status = signed_out
+            .mock("POST", status_path.as_str())
+            .with_status(403)
+            .with_body(r#"{"error":"forbidden"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+
+        let rpc_root = rpc
+            .mock("GET", "/")
+            .with_status(200)
+            .with_body(r#"<html><script>{"csrfToken":""}</script></html>"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let rpc_status = rpc
+            .mock("POST", status_path.as_str())
+            .with_status(401)
+            .with_body(
+                r#"{"code":"unauthenticated","message":"unauthenticated: missing CSRF token"}"#,
+            )
+            .expect(1)
+            .create_async()
+            .await;
+        let quota = quota_mock(&mut rpc, "KEYRING-AT")
+            .expect(0)
+            .create_async()
+            .await;
+
+        let blob = keyring_blob(VALID, true);
+        let (_td, cache) = fixture();
+
+        let err = run(
+            &cache,
+            RemoteOverride {
+                credential: SavedCredential::Blob(&blob),
+                endpoints: Some(&eps),
+                local_bases: Some(vec![
+                    Candidate {
+                        base: aux.url(),
+                        pid: Some(7),
+                        ide: false,
+                    },
+                    Candidate {
+                        base: signed_out.url(),
+                        pid: Some(9539),
+                        ide: false,
+                    },
+                    Candidate {
+                        base: rpc.url(),
+                        pid: Some(7),
+                        ide: false,
+                    },
+                ]),
+                ..Default::default()
+            },
+            Duration::ZERO,
+        )
+        .await
+        .expect_err("signed-out process must still outrank another process's missing CSRF");
+
+        aux_root.assert_async().await;
+        aux_status.assert_async().await;
+        signed_out_root.assert_async().await;
+        signed_out_status.assert_async().await;
+        rpc_root.assert_async().await;
+        rpc_status.assert_async().await;
+        quota.assert_async().await;
+        // Proves pid 7's earlier 401 was dropped while pid 9539's 403 survived.
+        assert!(matches!(err, AppError::Http { status: 403, .. }), "{err}");
+    }
+
+    #[tokio::test]
+    async fn missing_csrf_does_not_hide_a_genuine_or_unowned_auth_rejection() {
+        let mut rejected = mockito::Server::new_async().await;
+        let mut rpc = mockito::Server::new_async().await;
+        let path = format!("/{STATUS_RPC}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let rpc_root = rpc
+            .mock("GET", "/")
+            .with_status(200)
+            .with_body(r#"{"csrfToken":""}"#)
+            .expect(4)
+            .create_async()
+            .await;
+        let rpc_status = rpc
+            .mock("POST", path.as_str())
+            .with_status(401)
+            .with_body(r#"{"code":"unauthenticated","message":"missing CSRF token"}"#)
+            .expect(4)
+            .create_async()
+            .await;
+        for (owner, token, status, body) in [
+            (Some(7), None, 401, r#"{"error":"sign in again"}"#),
+            (Some(7), None, 403, "unauthorized\n"),
+            (Some(7), Some("test-csrf"), 401, "unauthorized\n"),
+            (None, None, 401, "unauthorized\n"),
+        ] {
+            let root = rejected
+                .mock("GET", "/")
+                .with_status(200)
+                .with_body(serde_json::json!({ "csrfToken": token.unwrap_or("") }).to_string())
+                .expect(1)
+                .create_async()
+                .await;
+            let response = rejected.mock("POST", path.as_str());
+            let response = if let Some(token) = token {
+                response.match_header("x-codeium-csrf-token", token)
+            } else {
+                response.match_header("x-codeium-csrf-token", mockito::Matcher::Missing)
+            };
+            let response = response
+                .with_status(status)
+                .with_body(body)
+                .expect(1)
+                .create_async()
+                .await;
+            let candidates = [
+                Candidate {
+                    base: rejected.url(),
+                    pid: owner,
+                    ide: false,
+                },
+                Candidate {
+                    base: rpc.url(),
+                    pid: Some(7),
+                    ide: false,
+                },
+            ];
+            let Err(error) = open_session(&client, Some(&candidates), true).await else {
+                panic!("both listeners rejected the request");
+            };
+            assert!(
+                matches!(&error, AppError::Http { status: code, body: raw }
+                    if *code == status as u16 && raw == body),
+                "rejection from {owner:?} (token: {token:?}, HTTP {status}) must survive: {error:?}"
+            );
+            assert!(remote_fallback_reason(&error).is_none());
+            root.assert_async().await;
+            response.assert_async().await;
+            root.remove_async().await;
+            response.remove_async().await;
+        }
+        rpc_root.assert_async().await;
+        rpc_status.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn an_explicit_loopback_probe_remains_explicit_after_discovery_deduplication() {
+        let mut auxiliary = mockito::Server::new_async().await;
+        let mut rpc = mockito::Server::new_async().await;
+        let path = format!("/{STATUS_RPC}");
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let auxiliary_root = auxiliary
+            .mock("GET", "/")
+            .with_status(401)
+            .expect(1)
+            .create_async()
+            .await;
+        let auxiliary_status = auxiliary
+            .mock("POST", path.as_str())
+            .with_status(401)
+            .with_body("unauthorized\n")
+            .expect(1)
+            .create_async()
+            .await;
+        let rpc_root = rpc
+            .mock("GET", "/")
+            .with_body(r#"{"csrfToken":""}"#)
+            .expect(2)
+            .create_async()
+            .await;
+        let rpc_status = rpc
+            .mock("POST", path.as_str())
+            .with_status(401)
+            .with_body(r#"{"code":"unauthenticated","message":"missing CSRF token"}"#)
+            .expect(2)
+            .create_async()
+            .await;
+        let discovered = vec![
+            (7, auxiliary.socket_address().port()),
+            (7, rpc.socket_address().port()),
+        ];
+
+        let explicit_auxiliary =
+            candidate_bases_with(Some(&auxiliary.url()), discovered.clone(), &no_ide());
+        assert_eq!(
+            explicit_auxiliary.candidates.len(),
+            2,
+            "override deduplicated"
+        );
+        assert_eq!(explicit_auxiliary.candidates[0].pid, Some(7));
+        let Err(error) = probe_session(&client, explicit_auxiliary).await else {
+            panic!("neither listener accepted the request");
+        };
+        assert!(matches!(&error, AppError::Http { status: 401, body } if body == "unauthorized\n"));
+        assert!(remote_fallback_reason(&error).is_none());
+
+        // The known PID is still used to skip sibling probes when the
+        // explicit endpoint itself needs a CSRF token it did not publish.
+        let explicit_rpc = candidate_bases_with(Some(&rpc.url()), discovered, &no_ide());
+        let Err(error) = probe_session(&client, explicit_rpc).await else {
+            panic!("explicit RPC listener requires CSRF");
+        };
+        assert!(is_missing_csrf(&error));
+        auxiliary_root.assert_async().await;
+        auxiliary_status.assert_async().await;
+        rpc_root.assert_async().await;
+        rpc_status.assert_async().await;
+    }
+
     /// The refreshed token is persisted under the session's fingerprint, so
     /// the next poll spends no round-trip on the same refresh.
     #[tokio::test]
@@ -4455,7 +4871,7 @@ mod tests {
         blob: &str,
     ) -> std::path::PathBuf {
         let path = dir.join("agy");
-        super::super::agy::test_support::write_script(
+        crate::test_support::write_script(
             &path,
             &format!(
                 "[ \"$1\" = -p ] && exit 1\necho \"$@\" >> '{}'\nprintf '%s' '{}' > '{}'",
@@ -4567,7 +4983,7 @@ mod tests {
     #[cfg(unix)]
     fn agy_reading(dir: &std::path::Path, runs: &std::path::Path) -> std::path::PathBuf {
         let path = dir.join("agy");
-        super::super::agy::test_support::write_script(
+        crate::test_support::write_script(
             &path,
             &format!(
                 "echo \"$@\" >> '{}'\n[ \"$1\" = -p ] || exit 1\ncat <<'EOF'\n{AGY_QUOTA}\nEOF",
@@ -4862,7 +5278,7 @@ mod tests {
                 blob["token"]["refresh_token"] = serde_json::json!("other-signin");
             }
             let agy = td.path().join("agy");
-            super::super::agy::test_support::write_script(
+            crate::test_support::write_script(
                 &agy,
                 &format!(
                     "echo run >> '{}'\nprintf '%s' '{}' > '{}'\ncat <<'EOF'\n{AGY_QUOTA}\nEOF",
@@ -4906,7 +5322,7 @@ mod tests {
             std::fs::write(&file, &original).unwrap();
             let fresh =
                 AGY_QUOTA.replace("\"remaining_fraction\":0.63", "\"remaining_fraction\":0.42");
-            super::super::agy::test_support::write_script(
+            crate::test_support::write_script(
                 &agy,
                 &format!(
                     "echo run >> '{}'\ncat <<'EOF'\n{fresh}\nEOF",
@@ -4971,7 +5387,7 @@ mod tests {
 
         // Case 2: `agy` is installed but exits non-zero.
         let failing_agy = td.path().join("agy-fail");
-        super::super::agy::test_support::write_script(&failing_agy, "exit 1");
+        crate::test_support::write_script(&failing_agy, "exit 1");
         let out = fetch_account_snapshot_at(
             &reqwest::Client::new(),
             &cache,
@@ -5118,7 +5534,7 @@ mod tests {
         let (td, cache) = fixture();
         let runs = td.path().join("runs");
         let agy = td.path().join("agy");
-        super::super::agy::test_support::write_script(
+        crate::test_support::write_script(
             &agy,
             &format!("echo \"$@\" >> '{}'\nexit 1", runs.display()),
         );
@@ -5189,7 +5605,7 @@ mod tests {
 
         // The floor passes, and `agy` stops answering.
         age_past_reading_floor(&cache);
-        super::super::agy::test_support::write_script(
+        crate::test_support::write_script(
             &agy,
             &format!("echo \"$@\" >> '{}'\nexit 1", runs.display()),
         );
@@ -5224,7 +5640,7 @@ mod tests {
         let blob = keyring_blob(VALID, true);
         let (td, cache) = fixture();
         let agy = td.path().join("agy");
-        super::super::agy::test_support::write_script(&agy, "exit 1");
+        crate::test_support::write_script(&agy, "exit 1");
         let remote = || RemoteOverride {
             agy: super::super::agy::AgyCommand::At(agy.clone()),
             ..remote(&blob, &eps)

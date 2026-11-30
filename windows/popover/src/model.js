@@ -7,7 +7,7 @@ import { m } from "./paraglide/messages.js";
 
 /** @typedef {import("./lib/types").Card} Card */
 /** @typedef {import("./lib/types").Layout} Layout */
-/** @typedef {import("./lib/types").Payload} Payload */
+/** @typedef {import("./lib/types").Payload & {desktop: string, omarchy: ReturnType<typeof normalizeOmarchy>}} Payload */
 /** @typedef {import("./lib/types").Row} Row */
 /** @typedef {import("./lib/types").RowPrefs} RowPrefs */
 /** @typedef {import("./lib/types").ExplainedError} ExplainedError */
@@ -46,9 +46,14 @@ export function emptyPayload(hostError) {
     notificationsEnabled: true,
     notificationsThreshold: 97,
     os: "",
+    desktop: "",
+    omarchy: null,
     primary: "",
     entries: [],
     refreshMinutes: 5,
+    popoverWidth: null,
+    popoverWidthDefaults: { classic: 300, native: 390 },
+    popoverWidthError: "",
     shortcut: "",
     shortcutError: "",
     updates: "notify",
@@ -61,6 +66,24 @@ export function emptyPayload(hostError) {
     accent: null,
     keyCheck: null,
     signIn: null,
+  };
+}
+
+// `[tray] width` as the host read it: any u16, or null for the style's own width. It can
+// sit outside the active style's limits (a hand-edited file, 0 included, or a style change);
+// the control clamps it for display the way the host clamps it for the window.
+function normalizePopoverWidth(value) {
+  return Number.isInteger(value) && value >= 0 && value <= 65535 ? value : null;
+}
+
+// Each style's own width on this host, sent as [classic, native]. The fallbacks are the
+// hosts' constants, for a payload that carries none (the empty one before the first report).
+// 21845 is the widest whose upper limit, three times it, still fits the u16 the host stores.
+function normalizePopoverWidthDefaults(value, os) {
+  const own = (width, fallback) => (Number.isInteger(width) && width > 0 && width <= 21845 ? width : fallback);
+  return {
+    classic: own(value?.[0], os === "macos" ? 320 : 300),
+    native: own(value?.[1], 390),
   };
 }
 
@@ -99,9 +122,14 @@ function normalizePayload(parsed) {
     notificationsEnabled: parsed.notifications_enabled !== false,
     notificationsThreshold: Number.isInteger(parsed.notifications_threshold) && parsed.notifications_threshold >= 1 && parsed.notifications_threshold <= 100 ? parsed.notifications_threshold : 97,
     os: normalizeOs(parsed.os),
+    desktop: normalizeDesktop(parsed.desktop),
+    omarchy: normalizeOmarchy(parsed.omarchy),
     primary: clean(parsed.primary, 180),
     entries,
     refreshMinutes: normalizeRefreshMinutes(parsed.refresh_minutes),
+    popoverWidth: normalizePopoverWidth(parsed.popover_width),
+    popoverWidthDefaults: normalizePopoverWidthDefaults(parsed.popover_width_defaults, normalizeOs(parsed.os)),
+    popoverWidthError: clean(parsed.popover_width_error, 300),
     shortcut: clean(parsed.shortcut, 64),
     shortcutError: clean(parsed.shortcut_error, 300),
     updates: normalizeUpdateMode(parsed.updates),
@@ -123,6 +151,40 @@ function normalizeAccent(value) {
   const color = /^#[0-9a-f]{6}$/i;
   if (!color.test(value.light) || !color.test(value.dark)) return null;
   return { light: value.light.toLowerCase(), dark: value.dark.toLowerCase() };
+}
+
+const OMARCHY_COLORS = [
+  "background", "dark_background", "darker_background", "lighter_background",
+  "foreground", "dark_foreground", "light_foreground", "bright_foreground",
+  "accent", "muted", "selection", "red", "yellow", "orange", "green", "blue", "cyan", "magenta",
+];
+
+function normalizeDesktop(value) {
+  return value === "omarchy" ? value : "";
+}
+
+function isPlainRecord(value) {
+  if (!isPlainObject(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  return prototype === Object.prototype || prototype === null;
+}
+
+/** @returns {{mode: "dark" | "light", rounding: number, colors: Record<string, string>} | null} */
+function normalizeOmarchy(value) {
+  if (!isPlainRecord(value)) return null;
+  const { mode, rounding, colors: input } = value;
+  if (mode !== "dark" && mode !== "light") return null;
+  if (!Number.isInteger(rounding) || rounding < 0 || rounding > 40) return null;
+  if (!isPlainRecord(input)) return null;
+
+  const colors = {};
+  for (const key of OMARCHY_COLORS) {
+    if (!Object.hasOwn(input, key)) continue;
+    const color = input[key];
+    if (typeof color !== "string" || color.length !== 7 || !/^#[0-9a-f]{6}$/i.test(color)) return null;
+    colors[key] = color.toLowerCase();
+  }
+  return { mode, rounding, colors };
 }
 
 // The host's key-check verdict (`key_check` in the payload). Only the three
@@ -393,6 +455,7 @@ function normalizeUpdate(raw) {
   const url = clean(raw.url, 400);
   return {
     error: clean(raw.error, 300),
+    homebrew: raw.homebrew === true,
     installable: raw.installable === true,
     state: UPDATE_STATES.indexOf(state) < 0 ? "available" : state,
     url: url.startsWith(UPDATE_URL_PREFIX) ? url : "",
@@ -2328,6 +2391,7 @@ export function updateMessage(update, locale) {
       return update.error ? m.update_failed_with_error({ what, error: update.error }, options) : what + ".";
     }
     default:
+      if (update.homebrew) return "brew upgrade --cask ai-usagebar";
       if (update.installable) return version ? m.ready_to_install({ version }, options) : m.new_version_ready({}, options);
       return version ? m.update_available_uninstallable({ version }, options) : m.new_version_uninstallable({}, options);
   }

@@ -437,6 +437,21 @@ pub fn compact_cells(snapshot: &VendorSnapshot) -> (String, Vec<(String, PaceSev
         VendorSnapshot::Synthetic(s) => {
             (String::new(), vec![pct("week", s.weekly.utilization_pct)])
         }
+        VendorSnapshot::ExperientialLabs(s) => {
+            let mut cells = vec![usd_cell(s.balance_usd)];
+            if let Some(daily) = s.daily {
+                cells.push(pct("day", i32::from(daily.percent)));
+            }
+            (s.tier_name().unwrap_or_default().into(), cells)
+        }
+        VendorSnapshot::MartLlm(s) => (String::new(), vec![usd_cell(s.available_usd)]),
+        VendorSnapshot::Fireworks(s) => (
+            String::new(),
+            vec![(
+                format!("MTD {}", usd(s.monthly_cost_usd)),
+                PaceSeverity::Low,
+            )],
+        ),
         VendorSnapshot::Lyceum(s) => (
             String::new(),
             vec![(usd(s.available_credits), PaceSeverity::Low)],
@@ -794,6 +809,7 @@ pub fn headline_pct(snapshot: &VendorSnapshot) -> Option<i32> {
         .into_iter()
         .flatten()
         .max(),
+        VendorSnapshot::ExperientialLabs(s) => s.daily.map(|daily| i32::from(daily.percent)),
         VendorSnapshot::Custom(s) => s.metrics.first().map(|metric| i32::from(metric.pct)),
         VendorSnapshot::Openrouter(_)
         | VendorSnapshot::OrcaRouter(_)
@@ -802,6 +818,8 @@ pub fn headline_pct(snapshot: &VendorSnapshot) -> Option<i32> {
         | VendorSnapshot::Kilo(_)
         | VendorSnapshot::Novita(_)
         | VendorSnapshot::Lyceum(_)
+        | VendorSnapshot::MartLlm(_)
+        | VendorSnapshot::Fireworks(_)
         | VendorSnapshot::Moonshot(_)
         | VendorSnapshot::Grok(_) => None,
     }
@@ -871,6 +889,9 @@ pub(crate) fn sections_with_metadata_for(
                 VendorSnapshot::Novita(s) => novita_sections(s, prefs),
                 VendorSnapshot::Synthetic(s) => synthetic_sections(s, now, pace_tolerance),
                 VendorSnapshot::Lyceum(s) => lyceum_sections(s),
+                VendorSnapshot::ExperientialLabs(s) => explabs_sections(s, now, pace_tolerance),
+                VendorSnapshot::MartLlm(s) => martllm_sections(s),
+                VendorSnapshot::Fireworks(s) => fireworks_sections(s),
                 VendorSnapshot::Moonshot(s) => moonshot_sections(s, prefs),
                 VendorSnapshot::Grok(s) => grok_sections(s, prefs),
                 VendorSnapshot::SuperGrok(s) => supergrok_sections(s, now, pace_tolerance),
@@ -2013,6 +2034,77 @@ fn synthetic_sections(
         });
     }
     sections
+}
+
+fn explabs_sections(
+    s: &crate::explabs::Snapshot,
+    now: DateTime<Utc>,
+    pace_tolerance: u32,
+) -> SectionBuilder {
+    let name = crate::vendor::VendorId::ExperientialLabs.display_name();
+    let mut sections = SectionBuilder::new(vec![
+        Section::Title {
+            left: s
+                .tier_name()
+                .map_or_else(|| name.into(), |tier| format!("{name} {tier}")),
+            right: None,
+        },
+        Section::Spacer,
+        Section::Text {
+            label: "Wallet balance".into(),
+            value: usd(s.balance_usd),
+        },
+    ]);
+    if let Some(daily) = s.daily {
+        push_window(
+            &mut sections,
+            daily.label(),
+            &daily.window(),
+            now,
+            pace_tolerance,
+            true,
+        );
+    }
+    sections
+}
+
+fn martllm_sections(s: &crate::usage::MartLlmSnapshot) -> SectionBuilder {
+    let mut sections = SectionBuilder::new(vec![
+        Section::Title {
+            left: crate::vendor::VendorId::MartLlm.display_name().into(),
+            right: None,
+        },
+        Section::Spacer,
+        Section::Text {
+            label: "Available balance".into(),
+            value: usd(s.available_usd),
+        },
+    ]);
+    if s.held_usd > 0.0 {
+        sections.push(Section::Text {
+            label: "Total balance".into(),
+            value: usd(s.balance_usd),
+        });
+        sections.push(Section::Text {
+            label: "Held for requests".into(),
+            value: usd(s.held_usd),
+        });
+    }
+    sections
+}
+
+fn fireworks_sections(s: &crate::usage::FireworksSnapshot) -> SectionBuilder {
+    SectionBuilder::new(vec![
+        Section::Title {
+            left: crate::vendor::VendorId::Fireworks.display_name().into(),
+            right: None,
+        },
+        Section::Spacer,
+        Section::Text {
+            label: "Month-to-date spend (UTC)".into(),
+            value: usd(s.monthly_cost_usd),
+        },
+    ])
 }
 
 fn lyceum_sections(s: &crate::usage::LyceumSnapshot) -> SectionBuilder {
@@ -3196,6 +3288,55 @@ mod tests {
 
     fn now() -> DateTime<Utc> {
         Utc.with_ymd_and_hms(2026, 5, 23, 12, 0, 0).unwrap()
+    }
+
+    #[test]
+    fn fireworks_report_shows_cost_without_a_balance_or_quota() {
+        let reading = VendorSnapshot::Fireworks(crate::usage::FireworksSnapshot {
+            monthly_cost_usd: 12.05,
+        });
+        assert_eq!(headline_pct(&reading), None);
+        assert_eq!(compact_cells(&reading).1[0].0, "MTD $12.05");
+        let rows = sections_with_metadata_for(&ready(reading), now(), 5);
+        assert!(
+            !rows
+                .iter()
+                .any(|row| matches!(row.section, Section::Metric { .. }))
+        );
+        assert!(rows.iter().any(|row| matches!(
+            &row.section, Section::Text { label, value }
+                if label == "Month-to-date spend (UTC)" && value == "$12.05"
+        )));
+    }
+
+    #[test]
+    fn martllm_report_shows_available_balance_without_inventing_quota() {
+        for held_usd in [0.0, 0.35] {
+            let reading = VendorSnapshot::MartLlm(crate::usage::MartLlmSnapshot {
+                available_usd: 12.05,
+                balance_usd: 12.05 + held_usd,
+                held_usd,
+            });
+            assert_eq!(headline_pct(&reading), None);
+            assert_eq!(compact_cells(&reading).1[0].0, "$12.05");
+            let rows = sections_with_metadata_for(&ready(reading), now(), 5);
+            assert!(
+                !rows
+                    .iter()
+                    .any(|row| matches!(row.section, Section::Metric { .. }))
+            );
+            assert!(rows.iter().any(|row| matches!(
+                &row.section, Section::Text { label, value }
+                    if label == "Available balance" && value == "$12.05"
+            )));
+            assert_eq!(
+                rows.iter().any(|row| matches!(
+                    &row.section, Section::Text { label, value }
+                        if label == "Held for requests" && value == "$0.35"
+                )),
+                held_usd > 0.0
+            );
+        }
     }
 
     #[test]

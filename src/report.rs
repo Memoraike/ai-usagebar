@@ -23,7 +23,7 @@ use serde_json::json;
 use crate::config::{Config, CredentialProbes};
 use crate::context::activity::{ProcessProbe, SessionActivity, SystemProbe};
 use crate::context::{ContextScan, ContextSession, ContextUsage};
-use crate::tui::app::{Freshness, TabId, TabSource, TabState, refresh_one, tabs_with_desktop};
+use crate::tui::app::{Freshness, TabId, TabSource, TabState, all_tabs_with_desktop, refresh_one};
 use crate::tui::context::format_tokens;
 use crate::tui::panels::{Section, sections_with_metadata_for};
 
@@ -82,6 +82,93 @@ struct Entry {
     /// `[ui] provider_status = false`, and for every provider without a
     /// checked status source.
     incident: Option<crate::incident::IncidentBanner>,
+}
+
+impl Entry {
+    /// Fill the structured pace fields and record one sparkline sample.
+    ///
+    /// The projection is deliberately withheld until 10% of the window has
+    /// elapsed: a single early reading would otherwise print four-digit
+    /// estimates. It is a pace estimate, not a prediction.
+    fn annotate(&mut self, mut history: Option<&mut crate::history::History>, now: DateTime<Utc>) {
+        if self.stale || self.error.is_some() {
+            return;
+        }
+        for section in &mut self.sections {
+            let ReportSection::Metric {
+                label,
+                percent,
+                percent_precise,
+                reset_at,
+                window_secs,
+                group,
+                regen,
+                elapsed_percent,
+                projected_percent,
+                spark,
+                spark_points,
+                ..
+            } = section
+            else {
+                continue;
+            };
+            if group.as_deref() == Some(SESSIONS_GROUP)
+                || reset_at.is_some_and(|reset| reset <= now)
+            {
+                continue;
+            }
+            // Refill budgets are not a constant-rate allowance until reset.
+            if regen.is_none() {
+                let usage = percent_precise
+                    .filter(|pct| pct.is_finite() && *pct >= 0.0)
+                    .unwrap_or(f64::from(*percent));
+                (*elapsed_percent, *projected_percent) =
+                    usage_pace(usage, *reset_at, *window_secs, now);
+            }
+            if let Some(history) = history.as_deref_mut() {
+                let key = crate::history::metric_key(&self.id, group.as_deref(), label);
+                if let Some((line, points)) = history.record(key, *reset_at, *percent, now) {
+                    *spark = Some(line);
+                    *spark_points = Some(points);
+                }
+            }
+        }
+    }
+}
+
+fn usage_pace(
+    used: f64,
+    reset: Option<DateTime<Utc>>,
+    window_secs: Option<u64>,
+    now: DateTime<Utc>,
+) -> (Option<u8>, Option<u16>) {
+    let Some((reset, secs)) = reset.zip(window_secs.filter(|secs| *secs > 0)) else {
+        return (None, None);
+    };
+    if reset <= now {
+        return (None, None);
+    }
+    let total = i128::from(secs) * 1000;
+    let remaining = i128::from(reset.signed_duration_since(now).num_milliseconds());
+    let elapsed = (total - remaining).max(0);
+    let projection = (elapsed * 10 >= total && used > 0.0)
+        .then(|| (used * total as f64 / elapsed as f64).min(999.0) as u16);
+    (Some((elapsed * 100 / total) as u8), projection)
+}
+
+fn annotate_usage(entries: &mut [Entry], trend_dir: Option<&std::path::Path>, now: DateTime<Utc>) {
+    if let Some(dir) = trend_dir
+        && crate::history::with_at(dir, now, |history| {
+            for entry in &mut *entries {
+                entry.annotate(Some(history), now);
+            }
+        })
+    {
+        return;
+    }
+    for entry in entries {
+        entry.annotate(None, now);
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -160,6 +247,129 @@ fn report_targets_for_filter_with_config(
         .collect()
 }
 
+/// Drop the targets `[ui] hidden_accounts` names, before anything is fetched:
+/// an account that is off costs no usage request and no status-page lookup,
+/// because it never becomes an entry.
+///
+/// A status-line session answers to its own id and to the `antigravity` tab
+/// it was expanded from, so hiding the tab hides its sessions here as it
+/// hides the tab in the TUI.
+///
+/// A wire-only read keeps every target. Its one caller is the tray's key
+/// check (`tray::providers::fetch_filtered_report`), which must get a verdict
+/// for the key just typed whether or not that account is on show.
+fn without_hidden_targets(
+    config: &Config,
+    targets: Vec<ReportTarget>,
+    freshness: Freshness,
+) -> Vec<ReportTarget> {
+    if freshness == Freshness::Wire || config.ui.hidden_accounts.is_empty() {
+        return targets;
+    }
+    let hidden = |id: String| config.ui.is_account_hidden(&id);
+    targets
+        .into_iter()
+        .filter(|target| {
+            let tab_hidden = matches!(
+                target,
+                ReportTarget::AntigravityAccount(tab, _) if hidden(tab_report_id(config, tab))
+            );
+            !tab_hidden && !hidden(report_target_id_with_config(config, target))
+        })
+        .collect()
+}
+
+/// What a whole report reads: every tab, the Antigravity one expanded into
+/// its status-line `sessions`, minus the accounts `[ui] hidden_accounts`
+/// names. The fetches are made for this list and nothing else, so it is where
+/// "a hidden account is not fetched" is decided for `usage` and `usage --json`.
+fn whole_report_targets(
+    config: &Config,
+    tabs: &[TabId],
+    sessions: &[crate::antigravity::statusline::AccountSession],
+    freshness: Freshness,
+) -> Vec<ReportTarget> {
+    without_hidden_targets(config, expand_antigravity_tabs(tabs, sessions), freshness)
+}
+
+/// What a report narrowed to one provider (and optionally one account) reads,
+/// or why it reads nothing: the MCP `get_usage` filter and the tray's key
+/// check. `tabs` and `sessions` are the ones before `[ui] hidden_accounts`
+/// applies, which is how the error can tell an account that is off from one
+/// that does not exist.
+fn provider_report_targets(
+    config: &Config,
+    tabs: &[TabId],
+    sessions: &[crate::antigravity::statusline::AccountSession],
+    provider: &str,
+    account: Option<&str>,
+    freshness: Freshness,
+) -> std::result::Result<Vec<ReportTarget>, String> {
+    let tabs: Vec<_> = tabs
+        .iter()
+        .filter(|tab| tab_provider_id(config, tab) == provider)
+        .cloned()
+        .collect();
+    if tabs.is_empty() {
+        return Err(format!("no enabled provider matches {provider}"));
+    }
+    let expanded = expand_antigravity_tabs(&tabs, sessions);
+    let matching = report_targets_for_filter_with_config(config, &expanded, provider, account);
+    let suffix = account.map_or(String::new(), |label| format!(" account {label}"));
+    visible_targets_or_reason(config, matching, &format!("{provider}{suffix}"), freshness)
+}
+
+/// What a one-entry refresh reads (a frontend's per-provider "Refresh"), or
+/// why it reads nothing. `tabs` and `sessions` as in
+/// [`provider_report_targets`].
+fn entry_report_targets(
+    config: &Config,
+    tabs: &[TabId],
+    sessions: &[crate::antigravity::statusline::AccountSession],
+    entry_id: &str,
+) -> std::result::Result<Vec<ReportTarget>, String> {
+    let expanded = expand_antigravity_tabs(tabs, sessions);
+    let matching = report_targets_matching_with_config(config, &expanded, entry_id);
+    visible_targets_or_reason(config, matching, entry_id, Freshness::Cached)
+}
+
+/// `matching` without the hidden accounts, or the reason nothing is left.
+/// The two reasons name different keys to fix: nothing enabled matches
+/// `wanted`, or everything that matches is in `[ui] hidden_accounts`.
+fn visible_targets_or_reason(
+    config: &Config,
+    matching: Vec<ReportTarget>,
+    wanted: &str,
+    freshness: Freshness,
+) -> std::result::Result<Vec<ReportTarget>, String> {
+    if matching.is_empty() {
+        return Err(format!("no enabled provider matches {wanted}"));
+    }
+    let visible = without_hidden_targets(config, matching, freshness);
+    if visible.is_empty() {
+        return Err(format!("{wanted} is listed in [ui] hidden_accounts"));
+    }
+    Ok(visible)
+}
+
+/// A whole report's entries, or the error for a report that has none. Every
+/// visible target becomes an entry, so none means `[ui] hidden_accounts`
+/// names them all. That is an error and not an empty document, which would
+/// read as a report with nothing wrong in it; and it is not "no vendors
+/// enabled", because the key to fix is a different one. `config_path` is the
+/// file the message points at ([`crate::config::config_path_hint`]).
+fn visible_entries_or_all_hidden(
+    entries: Vec<Entry>,
+    config_path: &str,
+) -> std::result::Result<Vec<Entry>, String> {
+    if entries.is_empty() {
+        return Err(format!(
+            "every enabled account is listed in [ui] hidden_accounts in {config_path}"
+        ));
+    }
+    Ok(entries)
+}
+
 #[cfg(test)]
 fn report_targets_matching(targets: &[ReportTarget], entry_id: &str) -> Vec<ReportTarget> {
     targets
@@ -215,6 +425,23 @@ enum ReportSection {
         /// month or an unstated window omits the field rather than guessing.
         #[serde(skip_serializing_if = "Option::is_none")]
         window_secs: Option<u64>,
+        /// Percent of the window already elapsed at report time. Present only
+        /// when both `reset_at` and `window_secs` are known, so a calendar
+        /// month or an unstated window stays absent rather than guessed.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        elapsed_percent: Option<u8>,
+        /// Final percent at the same pace, once at least 10% of the window has
+        /// elapsed and usage is non-zero. Capped at 999; absent when the
+        /// denominator is unknown. This is a pace estimate, not a prediction.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        projected_percent: Option<u16>,
+        /// Recent samples of this metric as Unicode blocks, oldest to newest.
+        /// Present after three samples; a compact trend for text frontends.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        spark: Option<String>,
+        /// The same samples as percentages, for frontends that draw a line.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        spark_points: Option<Vec<u16>>,
         /// Sub-group heading the metric belongs under (SuperGrok's product
         /// slices under `"Breakdown"`), so a frontend can draw it compactly
         /// beneath that heading instead of as a peer of the overall meter.
@@ -338,28 +565,17 @@ async fn collect_filtered_json_with(
 
     let config = Config::load().map_err(|error| error.user_message())?;
     let client = crate::widget::run::http_client().map_err(|error| error.user_message())?;
-    let tabs: Vec<TabId> = tabs_with_desktop(&config)
-        .into_iter()
-        .filter(|tab| tab_provider_id(tab) == provider)
-        .collect();
-    if tabs.is_empty() {
-        return Err(format!("no enabled provider matches {provider}"));
-    }
-    let accounts = if provider == crate::vendor::VendorId::Antigravity.slug() {
+    let tabs = all_tabs_with_desktop(&config);
+    let accounts = if provider == crate::vendor::VendorId::Antigravity.slug()
+        && tabs
+            .iter()
+            .any(|tab| tab.vendor_id() == Some(crate::vendor::VendorId::Antigravity))
+    {
         crate::antigravity::statusline::active_accounts().unwrap_or_default()
     } else {
         Vec::new()
     };
-    let targets = report_targets_for_filter_with_config(
-        &config,
-        &expand_antigravity_tabs(&tabs, &accounts),
-        provider,
-        account,
-    );
-    if targets.is_empty() {
-        let suffix = account.map_or(String::new(), |label| format!(" account {label}"));
-        return Err(format!("no enabled provider matches {provider}{suffix}"));
-    }
+    let targets = provider_report_targets(&config, &tabs, &accounts, provider, account, freshness)?;
     let entries = collect_report_targets_for(&client, &config, &targets, freshness).await;
     let overview = config.ui.overview_vendors.as_ref().map(|vendors| {
         vendors
@@ -374,11 +590,16 @@ async fn collect_filtered_json_with(
     ))
 }
 
-fn tab_provider_id(tab: &TabId) -> String {
-    match &tab.source {
-        TabSource::Builtin(vendor) => vendor.slug().to_string(),
-        TabSource::Custom { id, .. } => format!("custom:{id}"),
+/// The provider a filter names `tab` by: its report id up to any
+/// `@<account>`. A grouped `[[custom]]` source is `custom:<group>`, not its
+/// own `custom:<id>`, so the tabs kept here are the ones
+/// [`report_targets_for_filter_with_config`] can then match.
+fn tab_provider_id(config: &Config, tab: &TabId) -> String {
+    let mut id = tab_report_id(config, tab);
+    if let Some(at) = id.find('@') {
+        id.truncate(at);
     }
+    id
 }
 
 /// Snapshot one configured vendor or account — the entry whose `id` is
@@ -390,7 +611,7 @@ fn tab_provider_id(tab: &TabId) -> String {
 pub async fn collect_entry_json(entry_id: &str) -> std::result::Result<String, String> {
     let config = Config::load().map_err(|error| error.user_message())?;
     let client = crate::widget::run::http_client().map_err(|error| error.user_message())?;
-    let tabs = tabs_with_desktop(&config);
+    let tabs = all_tabs_with_desktop(&config);
     let accounts = if tabs
         .iter()
         .any(|tab| tab.vendor_id() == Some(crate::vendor::VendorId::Antigravity))
@@ -399,14 +620,7 @@ pub async fn collect_entry_json(entry_id: &str) -> std::result::Result<String, S
     } else {
         Vec::new()
     };
-    let targets = report_targets_matching_with_config(
-        &config,
-        &expand_antigravity_tabs(&tabs, &accounts),
-        entry_id,
-    );
-    if targets.is_empty() {
-        return Err(format!("no enabled provider matches {entry_id}"));
-    }
+    let targets = entry_report_targets(&config, &tabs, &accounts, entry_id)?;
     let entries = collect_report_targets_for(&client, &config, &targets, Freshness::Cached).await;
     Ok(render_json_entries(&entries))
 }
@@ -426,14 +640,17 @@ async fn collect_entries()
 -> std::result::Result<(Vec<Entry>, Option<&'static str>, Option<Vec<&'static str>>), String> {
     let config = Config::load().map_err(|error| error.user_message())?;
     let client = crate::widget::run::http_client().map_err(|error| error.user_message())?;
-    let tabs = tabs_with_desktop(&config);
+    let tabs = all_tabs_with_desktop(&config);
     if tabs.is_empty() {
         return Err(format!(
             "no vendors enabled in {}",
             crate::config::config_path_hint()
         ));
     }
-    let entries = collect_entries_for(&client, &config, &tabs, Freshness::Cached).await;
+    let entries = visible_entries_or_all_hidden(
+        collect_entries_for(&client, &config, &tabs, Freshness::Cached).await,
+        &crate::config::config_path_hint(),
+    )?;
     let overview = config
         .ui
         .overview_vendors
@@ -460,7 +677,7 @@ async fn collect_entries_for(
     } else {
         Vec::new()
     };
-    let targets = expand_antigravity_tabs(tabs, &accounts);
+    let targets = whole_report_targets(config, tabs, &accounts, freshness);
     collect_report_targets_for(client, config, &targets, freshness).await
 }
 
@@ -573,10 +790,18 @@ async fn entry_for_report_target(
     }
 }
 
-/// `priorities` adds the opt-in ranking (`usage --json --priorities`); `None`
-/// prints the report unchanged.
+/// Print usage, optionally adding the `usage --json --priorities` ranking.
 pub async fn run(json: bool, priorities: Option<crate::recommendation::Options>) -> i32 {
-    let (entries, primary, overview) = match collect_entries().await {
+    run_with_trend(json, priorities, false).await
+}
+
+/// Run the same report with optional local sampling for `usage --json --trend`.
+pub async fn run_with_trend(
+    json: bool,
+    priorities: Option<crate::recommendation::Options>,
+    trend: bool,
+) -> i32 {
+    let (mut entries, primary, overview) = match collect_entries().await {
         Ok(collected) => collected,
         Err(message) => {
             eprintln!("ai-usagebar usage: {message}");
@@ -585,6 +810,9 @@ pub async fn run(json: bool, priorities: Option<crate::recommendation::Options>)
     };
 
     if json {
+        let now = Utc::now();
+        let trend_dir = trend.then(crate::history::default_dir).flatten();
+        annotate_usage(&mut entries, trend_dir.as_deref(), now);
         let history_dir = priorities.and_then(|_| crate::recommendation::default_history_dir());
         let document = usage_json(
             &entries,
@@ -592,7 +820,7 @@ pub async fn run(json: bool, priorities: Option<crate::recommendation::Options>)
             overview.as_deref(),
             priorities,
             history_dir,
-            Utc::now(),
+            now,
         )
         .await;
         println!("{document}");
@@ -722,6 +950,10 @@ fn entry_from_state(tab: &TabId, state: &TabState, now: chrono::DateTime<Utc>) -
                         .window
                         .filter(|window| window.num_seconds() > 0)
                         .map(|window| window.num_seconds() as u64),
+                    elapsed_percent: None,
+                    projected_percent: None,
+                    spark: None,
+                    spark_points: None,
                     group: projected.group.map(str::to_string),
                     regen: projected.regen,
                     percent_precise: projected.percent_precise,
@@ -1084,6 +1316,10 @@ fn session_section(session: &ContextSession) -> ReportSection {
             .into(),
         reset_at: None,
         window_secs: None,
+        elapsed_percent: None,
+        projected_percent: None,
+        spark: None,
+        spark_points: None,
         group: Some(SESSIONS_GROUP.into()),
         regen: None,
         percent_precise: None,
@@ -1115,13 +1351,48 @@ pub(crate) fn tab_id(tab: &TabId) -> String {
     }
 }
 
-fn tab_report_id(config: &Config, tab: &TabId) -> String {
+/// The id a tab's report entry carries: `custom:<group>@<account>` for a
+/// grouped `[[custom]]` source, [`tab_id`] otherwise. `[ui] hidden_accounts`
+/// stores this one.
+pub(crate) fn tab_report_id(config: &Config, tab: &TabId) -> String {
     if let TabSource::Custom { id, .. } = &tab.source
         && let Some(provider) = config.custom_by_id(id)
     {
         return provider.report_id();
     }
     tab_id(tab)
+}
+
+/// The accounts the TUI Settings overlay offers an on/off row for, as
+/// `(report id, label)` in tab order. `tabs` is the list before
+/// `[ui] hidden_accounts` applies.
+///
+/// A named account gets a row, and so does the default account of a provider
+/// that has named ones. A provider with only its default account gets none:
+/// its own `enabled` switch already is that control. Whatever the list names
+/// gets a row regardless, so an entry can always be turned on again — by its
+/// bare id when no tab stands behind it (its provider is off, a status-line
+/// session, a leftover).
+pub(crate) fn account_switch_rows(config: &Config, tabs: &[TabId]) -> Vec<(String, String)> {
+    let has_named_accounts = |tab: &TabId| {
+        tab.account.is_some()
+            || tab.vendor_id().is_some_and(|vendor| {
+                tabs.iter()
+                    .any(|other| other.account.is_some() && other.vendor_id() == Some(vendor))
+            })
+    };
+    let mut rows: Vec<(String, String)> = tabs
+        .iter()
+        .map(|tab| (tab, tab_report_id(config, tab)))
+        .filter(|(tab, id)| has_named_accounts(tab) || config.ui.is_account_hidden(id))
+        .map(|(tab, id)| (id, tab_display_name(tab)))
+        .collect();
+    for id in &config.ui.hidden_accounts {
+        if !rows.iter().any(|(listed, _)| listed == id) {
+            rows.push((id.clone(), crate::display::sanitize_untrusted_field(id)));
+        }
+    }
+    rows
 }
 
 fn tab_name(tab: &TabId) -> String {
@@ -1284,6 +1555,10 @@ fn json_rows(entries: &[Entry]) -> Vec<serde_json::Value> {
                         severity,
                         reset_at,
                         window_secs,
+                        elapsed_percent,
+                        projected_percent,
+                        spark,
+                        spark_points,
                         group,
                         regen,
                         percent_precise,
@@ -1302,6 +1577,18 @@ fn json_rows(entries: &[Entry]) -> Vec<serde_json::Value> {
                         // Same rule as the `sections` serializer: absent, not null.
                         if let Some(secs) = window_secs {
                             metric["window_secs"] = json!(secs);
+                        }
+                        if let Some(elapsed) = elapsed_percent {
+                            metric["elapsed_percent"] = json!(elapsed);
+                        }
+                        if let Some(projected) = projected_percent {
+                            metric["projected_percent"] = json!(projected);
+                        }
+                        if let Some(spark) = spark {
+                            metric["spark"] = json!(spark);
+                        }
+                        if let Some(points) = spark_points {
+                            metric["spark_points"] = json!(points);
                         }
                         if let Some(group) = group {
                             metric["group"] = json!(group);
@@ -1562,12 +1849,137 @@ mod tests {
             severity: "mid".into(),
             reset_at: None,
             window_secs: None,
+            elapsed_percent: None,
+            projected_percent: None,
+            spark: None,
+            spark_points: None,
             group: None,
             regen: None,
             percent_precise: None,
             reading: None,
             model_pool: false,
         }
+    }
+
+    #[test]
+    fn trend_is_opt_in_and_skips_stale_errors_and_context_rows() {
+        let now = "2026-11-23T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let section = || {
+            let mut section = metric("Weekly (7d)", 12, "12%", "");
+            if let ReportSection::Metric {
+                reset_at,
+                window_secs,
+                ..
+            } = &mut section
+            {
+                *reset_at = Some(now + chrono::Duration::days(4));
+                *window_secs = Some(604_800);
+            }
+            section
+        };
+        let mut entries = [
+            entry("fresh", vec![section()]),
+            entry("stale", vec![section()]),
+            entry("failed", vec![section()]),
+            entry("context", vec![section()]),
+        ];
+        entries[1].stale = true;
+        entries[2].error = Some("not available".into());
+        if let ReportSection::Metric { group, .. } = &mut entries[3].sections[0] {
+            *group = Some(SESSIONS_GROUP.into());
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("trend-cache");
+        for step in 0..3 {
+            annotate_usage(
+                &mut entries,
+                None,
+                now + chrono::Duration::seconds(step * 60),
+            );
+        }
+        assert!(!directory.exists());
+        let plain = json_rows(&entries);
+        let row = &plain[0]["sections"][0];
+        assert_eq!(row["elapsed_percent"], 42);
+        assert_eq!(row["projected_percent"], 27);
+        assert!(row.get("spark").is_none());
+        assert!(row.get("spark_points").is_none());
+        for step in 0..3 {
+            annotate_usage(
+                &mut entries,
+                Some(&directory),
+                now + chrono::Duration::seconds(step * 60),
+            );
+        }
+        let rows = json_rows(&entries);
+        assert_eq!(rows[0]["sections"][0]["spark"], "▁▁▁");
+        assert_eq!(rows[0]["sections"][0]["spark_points"], json!([12, 12, 12]));
+        for row in &rows[1..] {
+            assert!(row["sections"][0].get("elapsed_percent").is_none());
+            assert!(row["sections"][0].get("projected_percent").is_none());
+            assert!(row["sections"][0].get("spark").is_none());
+            assert!(row["sections"][0].get("spark_points").is_none());
+        }
+        let state: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(directory.join("history.json")).unwrap())
+                .unwrap();
+        assert_eq!(state["series"].as_object().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_reset_that_jitters_between_fetches_keeps_one_trend() {
+        // Successive fetches report the same window's reset a fraction of a
+        // second apart (see `notify::RESET_MOVE_TOLERANCE_SECS`), here across
+        // a second boundary.
+        let now = "2026-11-23T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        // 14:59:59.661, so the later readings land past 15:00:00.
+        let reset = now + chrono::Duration::milliseconds(10_799_661);
+        let temp = tempfile::tempdir().unwrap();
+        let mut entries = [entry("claude", Vec::new())];
+        let readings = [(10, 0), (14, 488), (18, 700)];
+        for (step, (percent, jitter)) in readings.into_iter().enumerate() {
+            let mut section = metric("Session (5h)", percent, "", "");
+            if let ReportSection::Metric {
+                reset_at,
+                window_secs,
+                ..
+            } = &mut section
+            {
+                *reset_at = Some(reset + chrono::Duration::milliseconds(jitter));
+                *window_secs = Some(18_000);
+            }
+            entries[0].sections = vec![section];
+            let at = now + chrono::Duration::minutes(5 * step as i64);
+            annotate_usage(&mut entries, Some(temp.path()), at);
+        }
+        let rows = json_rows(&entries);
+        assert_eq!(rows[0]["sections"][0]["spark_points"], json!([10, 14, 18]));
+    }
+
+    #[test]
+    fn pace_uses_precise_elapsed_time_and_only_an_active_known_window() {
+        let now = "2026-11-23T12:00:00Z".parse::<DateTime<Utc>>().unwrap();
+        let after = |millis| Some(now + chrono::Duration::milliseconds(millis));
+        assert_eq!(
+            usage_pace(10.0, after(89_500), Some(100), now),
+            (Some(10), Some(95))
+        );
+        assert_eq!(
+            usage_pace(10.0, after(90_001), Some(100), now),
+            (Some(9), None)
+        );
+        assert_eq!(
+            usage_pace(0.0, after(50_000), Some(100), now),
+            (Some(50), None)
+        );
+        assert_eq!(
+            usage_pace(200.0, after(90_000), Some(100), now),
+            (Some(10), Some(999))
+        );
+        assert_eq!(usage_pace(10.0, after(50_000), None, now), (None, None));
+        assert_eq!(usage_pace(10.0, None, Some(100), now), (None, None));
+        assert_eq!(usage_pace(10.0, after(0), Some(100), now), (None, None));
+        assert_eq!(usage_pace(10.0, after(-100), Some(100), now), (None, None));
     }
 
     fn antigravity_account(index: usize) -> crate::antigravity::statusline::AccountSession {
@@ -3880,6 +4292,97 @@ mod tests {
         assert!(failed.sections.is_empty());
     }
 
+    /// The uncommented "accounts signed in inside WSL" recipe from
+    /// `config.example.toml`: every comment line from its first `[[custom]]`
+    /// to the end of that comment block.
+    fn shipped_wsl_recipe() -> String {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("config.example.toml");
+        let example = std::fs::read_to_string(path).unwrap();
+        let (_, after_heading) = example
+            .split_once("# Recipe: accounts signed in inside WSL")
+            .expect("the WSL recipe heading is gone from config.example.toml");
+        let (_, tables) = after_heading
+            .split_once("# [[custom]]")
+            .expect("the WSL recipe has no [[custom]] table");
+        let body: Vec<&str> = tables
+            .lines()
+            .skip(1)
+            .take_while(|line| line.starts_with('#'))
+            .map(|line| line.trim_start_matches('#').trim_start())
+            .collect();
+        format!("[[custom]]\n{}\n", body.join("\n"))
+    }
+
+    /// Verify that the example's pointers work against the publisher's
+    /// output contract without adding Python to the Cargo test requirements.
+    #[test]
+    fn shipped_wsl_recipe_projects_a_rekeyed_usage_report() {
+        let reset = DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let mut published = json!({
+            "published_at": "2026-11-20T12:00:00Z",
+            "entries": {
+                "openai@work": {
+                    "plan": "Plus",
+                    "stale": false,
+                    "metrics": {
+                        "ungrouped": {
+                            "18000": {"Codex 5h": {"percent": 42, "reset_at": reset}},
+                            "604800": {"Codex weekly": {"percent": 17, "reset_at": reset}}
+                        }
+                    }
+                }
+            }
+        });
+
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        std::io::Write::write_all(&mut file, shipped_wsl_recipe().as_bytes()).unwrap();
+        std::io::Write::flush(&mut file).unwrap();
+        let config = Config::load_from(file.path()).unwrap();
+        let [spec] = config.custom.as_slice() else {
+            panic!("the WSL recipe should declare one [[custom]] source");
+        };
+        assert_eq!(spec.report_id(), "custom:wsl-codex@work");
+
+        let snapshot = crate::custom::mapping::project(&published, spec).unwrap();
+        assert_eq!(snapshot.plan.as_deref(), Some("Plus"));
+        let read: Vec<_> = snapshot
+            .metrics
+            .iter()
+            .map(|m| (m.label.as_str(), m.pct, m.resets_at))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("Codex 5h", 42, Some(reset)),
+                ("Codex weekly", 17, Some(reset))
+            ]
+        );
+        let texts: Vec<_> = snapshot
+            .texts
+            .iter()
+            .map(|t| (t.label.as_str(), t.value.as_str()))
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                ("Stale in WSL", "false"),
+                ("Published", "2026-11-20T12:00:00Z")
+            ]
+        );
+
+        // An account that left the report fails its card by name rather than
+        // borrowing the next entry's figures, which a positional pointer into
+        // the unfiltered `entries` array would do.
+        published["entries"] = json!({"antigravity@0a1b": {"plan": "Plus"}});
+        let error = crate::custom::mapping::project(&published, spec)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("/entries/openai@work/plan is missing"),
+            "{error}"
+        );
+    }
+
     /// Every pid is running: the scan's own liveness filtering is covered by
     /// `context::activity`, so these tests are only about where results land.
     struct EverythingRuns;
@@ -4428,5 +4931,407 @@ mod default_label_report_tests {
             Some("personal"),
         );
         assert_eq!(one.len(), 1);
+    }
+
+    #[test]
+    fn a_provider_filter_keeps_every_account_of_a_custom_group() {
+        use crate::config::CustomProviderConfig;
+
+        // `get_usage` keeps the tabs whose provider id is `provider` before it
+        // compares report ids, so a grouped source has to answer to its group
+        // there: under `custom:<id>` no provider could reach it.
+        let source = |id: &str, grouped: Option<(&str, &str)>| CustomProviderConfig {
+            id: id.into(),
+            group: grouped.map(|(group, _)| group.into()),
+            account: grouped.map(|(_, account)| account.into()),
+            ..Default::default()
+        };
+        let config = Config {
+            custom: vec![
+                source("gem_home", Some(("gemini", "home"))),
+                source("gem_work", Some(("gemini", "work"))),
+                source("solo", None),
+            ],
+            ..Default::default()
+        };
+        let mut tabs: Vec<TabId> = config.custom.iter().map(TabId::custom).collect();
+        tabs.push(TabId::account_for(VendorId::Anthropic, "work"));
+
+        let provider = |tab: &TabId| tab_provider_id(&config, tab);
+        assert_eq!(provider(&tabs[0]), "custom:gemini");
+        assert_eq!(provider(&tabs[1]), "custom:gemini");
+        assert_eq!(provider(&tabs[2]), "custom:solo");
+        assert_eq!(provider(&tabs[3]), "anthropic");
+
+        // Both steps of the filter, the way `collect_filtered_json_with` runs them.
+        let kept: Vec<TabId> = tabs
+            .into_iter()
+            .filter(|tab| provider(tab) == "custom:gemini")
+            .collect();
+        let targets = expand_antigravity_tabs(&kept, &[]);
+        let ids = |account: Option<&str>| {
+            report_targets_for_filter_with_config(&config, &targets, "custom:gemini", account)
+                .iter()
+                .map(|target| report_target_id_with_config(&config, target))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(None), ["custom:gemini@home", "custom:gemini@work"]);
+        assert_eq!(ids(Some("work")), ["custom:gemini@work"]);
+    }
+}
+
+#[cfg(test)]
+mod hidden_account_tests {
+    use super::*;
+    use crate::config::CustomProviderConfig;
+    use crate::vendor::VendorId;
+
+    fn config_hiding(ids: &[&str]) -> Config {
+        let mut config = Config::default();
+        config.ui.hidden_accounts = ids.iter().map(|id| (*id).to_string()).collect();
+        config
+    }
+
+    fn custom_source(
+        id: &str,
+        short_name: &str,
+        account: Option<&str>,
+        url: &str,
+    ) -> CustomProviderConfig {
+        CustomProviderConfig {
+            id: id.into(),
+            name: if account.is_some() { "Example" } else { "Solo" }.into(),
+            short_name: short_name.into(),
+            group: account.map(|_| "example".into()),
+            account: account.map(str::to_owned),
+            enabled: true,
+            url: url.into(),
+            api_key: Some("test-key".into()),
+            metrics: vec![crate::config::CustomMetricSpec {
+                label: "Quota".into(),
+                percent: Some("/pct".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }
+    }
+
+    fn status_line_session(suffix: &str) -> crate::antigravity::statusline::AccountSession {
+        crate::antigravity::statusline::AccountSession {
+            id_suffix: suffix.into(),
+            masked_email: "a***@example.com".into(),
+            updated_at: Utc::now(),
+            snapshot: crate::usage::AntigravitySnapshot {
+                plan: "Pro".into(),
+                account: suffix.into(),
+                source: crate::usage::AntigravitySource::Statusline,
+                session: None,
+                weekly: None,
+                third_party_session: None,
+                third_party_weekly: None,
+                model_pools: Vec::new(),
+            },
+        }
+    }
+
+    fn openai_tabs() -> Vec<TabId> {
+        vec![
+            TabId::vendor(VendorId::Openai),
+            TabId::account_for(VendorId::Openai, "work"),
+            TabId::account_for(VendorId::Openai, "personal"),
+        ]
+    }
+
+    fn target_ids(config: &Config, targets: &[ReportTarget]) -> Vec<String> {
+        targets
+            .iter()
+            .map(|target| report_target_id_with_config(config, target))
+            .collect()
+    }
+
+    fn visible_ids(config: &Config, tabs: &[TabId], freshness: Freshness) -> Vec<String> {
+        target_ids(config, &whole_report_targets(config, tabs, &[], freshness))
+    }
+
+    /// The claim the switch rests on: a hidden account is not asked for
+    /// anything. A report makes its requests per target (`usage_entries_for`,
+    /// `provider_statuses_for`), so an account that is not a target is not
+    /// fetched. Asserted on the functions the three collectors take their
+    /// target list from (`whole_report_targets`, `provider_report_targets`,
+    /// `entry_report_targets`) rather than against a mock endpoint: the
+    /// collectors themselves load the real config and resolve the real cache
+    /// directory, which a test must not touch.
+    #[test]
+    fn a_hidden_account_is_dropped_and_its_siblings_stay() {
+        let config = config_hiding(&["openai@personal"]);
+        assert_eq!(
+            visible_ids(&config, &openai_tabs(), Freshness::Cached),
+            ["openai", "openai@work"]
+        );
+    }
+
+    #[test]
+    fn an_absent_list_keeps_every_target() {
+        let config = Config::default();
+        assert_eq!(
+            visible_ids(&config, &openai_tabs(), Freshness::Cached),
+            ["openai", "openai@work", "openai@personal"]
+        );
+    }
+
+    #[test]
+    fn an_id_that_names_no_account_changes_nothing() {
+        // A removed account, a typo, a provider that is off, and a provider
+        // slug standing where an account id belongs: none of them is an error
+        // and none hides a neighbour.
+        let config = config_hiding(&["openai@gone", "opnai@work", " openai@work", "open"]);
+        assert_eq!(
+            visible_ids(&config, &openai_tabs(), Freshness::Cached),
+            ["openai", "openai@work", "openai@personal"]
+        );
+    }
+
+    #[test]
+    fn the_key_check_reads_a_hidden_account_off_the_wire() {
+        // `collect_filtered_json_from_wire` is the tray's key check: the user
+        // just typed a key for this provider and waits for a verdict on it.
+        let config = config_hiding(&["openai", "openai@work", "openai@personal"]);
+        assert!(visible_ids(&config, &openai_tabs(), Freshness::Cached).is_empty());
+        assert_eq!(
+            visible_ids(&config, &openai_tabs(), Freshness::Wire),
+            ["openai", "openai@work", "openai@personal"]
+        );
+    }
+
+    fn example_custom_config(hidden: &[&str]) -> Config {
+        let mut config = config_hiding(hidden);
+        config.custom = vec![
+            custom_source(
+                "example_personal",
+                "exp",
+                Some("personal"),
+                "https://example.com/p",
+            ),
+            custom_source("example_work", "exw", Some("work"), "https://example.com/w"),
+            custom_source("solo", "sol", None, "https://example.com/s"),
+        ];
+        config.validate().unwrap();
+        config
+    }
+
+    #[test]
+    fn a_grouped_custom_account_is_hidden_by_its_report_id() {
+        let mut config = example_custom_config(&["custom:example@work"]);
+        let tabs: Vec<TabId> = config.custom.iter().map(TabId::custom).collect();
+        assert_eq!(
+            visible_ids(&config, &tabs, Freshness::Cached),
+            ["custom:example@personal", "custom:solo"]
+        );
+
+        // The source's own `id` is not the report id of a grouped account, so
+        // listing it hides nothing.
+        config.ui.hidden_accounts = vec!["custom:example_work".into()];
+        assert_eq!(visible_ids(&config, &tabs, Freshness::Cached).len(), 3);
+    }
+
+    #[test]
+    fn a_filtered_custom_group_obeys_hidden_accounts() {
+        let mut config = example_custom_config(&["custom:example@work"]);
+        let tabs: Vec<_> = config.custom.iter().map(TabId::custom).collect();
+        let ids = |config: &Config, provider: &str, account: Option<&str>| {
+            provider_report_targets(config, &tabs, &[], provider, account, Freshness::Cached)
+                .map(|targets| target_ids(config, &targets))
+        };
+        assert_eq!(
+            ids(&config, "custom:example", None).unwrap(),
+            ["custom:example@personal"]
+        );
+        assert_eq!(
+            ids(&config, "custom:example", Some("work")).unwrap_err(),
+            "custom:example account work is listed in [ui] hidden_accounts"
+        );
+        assert_eq!(
+            ids(&config, "custom:example_work", None).unwrap_err(),
+            "no enabled provider matches custom:example_work"
+        );
+
+        config
+            .ui
+            .hidden_accounts
+            .push("custom:example@personal".into());
+        assert_eq!(
+            ids(&config, "custom:example", None).unwrap_err(),
+            "custom:example is listed in [ui] hidden_accounts"
+        );
+        assert_eq!(ids(&config, "custom:solo", None).unwrap(), ["custom:solo"]);
+    }
+
+    #[test]
+    fn a_status_line_session_is_hidden_by_its_own_id_or_by_its_tab() {
+        let tabs = [TabId::vendor(VendorId::Antigravity)];
+        let sessions = [
+            status_line_session("000000000001"),
+            status_line_session("000000000002"),
+        ];
+        let ids = |config: &Config| -> Vec<String> {
+            let targets = whole_report_targets(config, &tabs, &sessions, Freshness::Cached);
+            target_ids(config, &targets)
+        };
+        assert_eq!(
+            ids(&config_hiding(&["antigravity@000000000001"])),
+            ["antigravity@000000000002"]
+        );
+        // The TUI has one Antigravity tab; hiding it hides what the report
+        // expands it into.
+        assert!(ids(&config_hiding(&["antigravity"])).is_empty());
+    }
+
+    #[test]
+    fn a_report_with_every_account_hidden_says_which_key_did_it() {
+        let Err(error) = visible_entries_or_all_hidden(Vec::new(), "/example/config.toml") else {
+            panic!("a report without entries is an error, not an empty document");
+        };
+        assert_eq!(
+            error,
+            "every enabled account is listed in [ui] hidden_accounts in /example/config.toml"
+        );
+    }
+
+    /// The provider filter behind MCP `get_usage` and the tray's key check.
+    #[test]
+    fn a_provider_report_leaves_hidden_accounts_out_and_says_so_when_none_is_left() {
+        let tabs = openai_tabs();
+        let ids = |config: &Config, account: Option<&str>, freshness: Freshness| {
+            provider_report_targets(config, &tabs, &[], "openai", account, freshness)
+                .map(|targets| target_ids(config, &targets))
+        };
+
+        let one_hidden = config_hiding(&["openai@personal"]);
+        assert_eq!(
+            ids(&one_hidden, None, Freshness::Cached).unwrap(),
+            ["openai", "openai@work"]
+        );
+        assert_eq!(
+            ids(&one_hidden, Some("work"), Freshness::Cached).unwrap(),
+            ["openai@work"]
+        );
+        // Asked for by name, the hidden account is an error that names the
+        // key, not a reading and not "no such provider".
+        assert_eq!(
+            ids(&one_hidden, Some("personal"), Freshness::Cached).unwrap_err(),
+            "openai account personal is listed in [ui] hidden_accounts"
+        );
+        // An account that does not exist keeps the message it always had.
+        assert_eq!(
+            ids(&one_hidden, Some("gone"), Freshness::Cached).unwrap_err(),
+            "no enabled provider matches openai account gone"
+        );
+
+        let all_hidden = config_hiding(&["openai", "openai@work", "openai@personal"]);
+        assert_eq!(
+            ids(&all_hidden, None, Freshness::Cached).unwrap_err(),
+            "openai is listed in [ui] hidden_accounts"
+        );
+        // The key check reads off the wire and is not filtered.
+        assert_eq!(
+            ids(&all_hidden, None, Freshness::Wire).unwrap(),
+            ["openai", "openai@work", "openai@personal"]
+        );
+    }
+
+    /// The one-entry refresh behind a frontend's per-provider "Refresh".
+    #[test]
+    fn an_entry_report_refuses_a_hidden_account_and_names_the_key() {
+        let config = config_hiding(&["openai@personal", "antigravity@000000000001"]);
+        let mut tabs = openai_tabs();
+        tabs.push(TabId::vendor(VendorId::Antigravity));
+        let sessions = [
+            status_line_session("000000000001"),
+            status_line_session("000000000002"),
+        ];
+        let ids = |entry_id: &str| {
+            entry_report_targets(&config, &tabs, &sessions, entry_id)
+                .map(|targets| target_ids(&config, &targets))
+        };
+
+        assert_eq!(ids("openai@work").unwrap(), ["openai@work"]);
+        assert_eq!(
+            ids("antigravity@000000000002").unwrap(),
+            ["antigravity@000000000002"]
+        );
+        assert_eq!(
+            ids("openai@personal").unwrap_err(),
+            "openai@personal is listed in [ui] hidden_accounts"
+        );
+        assert_eq!(
+            ids("antigravity@000000000001").unwrap_err(),
+            "antigravity@000000000001 is listed in [ui] hidden_accounts"
+        );
+        assert_eq!(
+            ids("openai@gone").unwrap_err(),
+            "no enabled provider matches openai@gone"
+        );
+    }
+
+    #[test]
+    fn settings_rows_cover_named_accounts_and_the_default_beside_them() {
+        let mut config = config_hiding(&[]);
+        config.custom = vec![
+            custom_source(
+                "example_personal",
+                "exp",
+                Some("personal"),
+                "https://example.com/p",
+            ),
+            custom_source("example_work", "exw", Some("work"), "https://example.com/w"),
+            custom_source("solo", "sol", None, "https://example.com/s"),
+        ];
+        let mut tabs = vec![TabId::vendor(VendorId::Cursor)];
+        tabs.extend(openai_tabs());
+        tabs.push(TabId::account("work"));
+        tabs.push(TabId::desktop_account("personal"));
+        // A provider's only account still gets a row when it is a named one.
+        tabs.push(TabId::account_for(VendorId::Copilot, "work"));
+        tabs.extend(config.custom.iter().map(TabId::custom));
+
+        let rows = account_switch_rows(&config, &tabs);
+        let ids: Vec<&str> = rows.iter().map(|(id, _)| id.as_str()).collect();
+        // Cursor and the ungrouped custom source are a default account with
+        // no named one beside it: the provider's own switch is the control,
+        // so they get no account row.
+        assert_eq!(
+            ids,
+            [
+                "openai",
+                "openai@work",
+                "openai@personal",
+                "anthropic@work",
+                "anthropic@personal",
+                "copilot@work",
+                "custom:example@personal",
+                "custom:example@work",
+            ]
+        );
+        let label = |id: &str| rows.iter().find(|(row, _)| row == id).unwrap().1.clone();
+        assert_eq!(label("openai"), "Codex");
+        assert_eq!(label("openai@work"), "Codex · work");
+        assert_eq!(label("anthropic@personal"), "Claude · personal (desktop)");
+        assert_eq!(label("custom:example@work"), "Example · work");
+    }
+
+    #[test]
+    fn settings_rows_always_include_what_the_list_names() {
+        // A single-account provider hidden by hand, and an id with no tab
+        // behind it: both must be reachable, or they could never be shown
+        // again from the overlay.
+        let config = config_hiding(&["cursor", "openai@gone"]);
+        let rows = account_switch_rows(&config, &[TabId::vendor(VendorId::Cursor)]);
+        assert_eq!(
+            rows,
+            [
+                ("cursor".to_string(), "Cursor".to_string()),
+                ("openai@gone".to_string(), "openai@gone".to_string()),
+            ]
+        );
     }
 }

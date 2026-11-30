@@ -241,6 +241,39 @@ assert.equal(parseHostPayload({ accent: { light: '#112233', dark: 'bad' } }).acc
 assert.equal(parseHostPayload({ accent: { light: '#112233' } }).accent, null);
 assert.equal(parseHostPayload({ accent: ['#112233', '#445566'] }).accent, null);
 assert.equal(emptyPayload('').accent, null);
+{
+  const appearance = {
+    mode: 'light',
+    rounding: 6,
+    colors: { background: '#AABBCC', dark_foreground: '#112233', unsupported: '#abcdef' },
+  };
+  const parsed = parseHostPayload(JSON.stringify({ os: 'linux', desktop: 'omarchy', omarchy: appearance }));
+  assert.equal(parsed.os, 'linux');
+  assert.equal(parsed.desktop, 'omarchy');
+  assert.deepEqual(parsed.omarchy, {
+    mode: 'light', rounding: 6,
+    colors: { background: '#aabbcc', dark_foreground: '#112233' },
+  });
+  assert.deepEqual(
+    parseHostPayload({ omarchy: { mode: 'dark', rounding: 0, colors: {} } }).omarchy,
+    { mode: 'dark', rounding: 0, colors: {} },
+  );
+  assert.equal(parseHostPayload({ omarchy: { ...appearance, rounding: 40 } }).omarchy.rounding, 40);
+  for (const desktop of ['Omarchy', ' omarchy', 'linux', ['omarchy'], null]) {
+    assert.equal(parseHostPayload({ desktop }).desktop, '');
+  }
+  for (const invalid of [
+    null, [], {}, 'omarchy', { ...appearance, mode: 'system' },
+    { ...appearance, colors: [] }, { ...appearance, colors: new Date(0) },
+    ...['#abc', '123456', '#123456\n', '#11223344', '#12345z', ['#112233']]
+      .map((background) => ({ ...appearance, colors: { background } })),
+    ...[-1, 41, 2.5, '6'].map((rounding) => ({ ...appearance, rounding })),
+  ]) {
+    assert.equal(parseHostPayload({ omarchy: invalid }).omarchy, null, JSON.stringify(invalid));
+  }
+  assert.equal(emptyPayload('').desktop, '');
+  assert.equal(emptyPayload('').omarchy, null);
+}
 assert.equal(Object.hasOwn(emptyPayload(''), 'menuBarShowAll'), false);
 assert.equal(Object.hasOwn(emptyPayload(''), 'menuBarHideValue'), false);
 assert.equal(Object.hasOwn(emptyPayload(''), 'menuBarNames'), false);
@@ -873,6 +906,7 @@ assert.equal(resetAlternate(badStampRow, 'exact', resetNow, utc), '');
   assert.equal(full.updates, 'auto');
   assert.deepEqual(full.update, {
     error: '',
+    homebrew: false,
     installable: false,
     state: 'downloading',
     url: 'https://github.com/akitaonrails/ai-usagebar/releases/tag/v1.12.0',
@@ -1188,6 +1222,9 @@ assert.equal(resetAlternate(badStampRow, 'exact', resetNow, utc), '');
   assert.equal(updateAction(withUpdate('failed').update, repo).cmd, 'install-update');
   assert.equal(updateMessage(withUpdate('available', { installable: true }).update), 'AI Usage v1.11.0 is ready to install.');
   assert.match(updateMessage(withUpdate('available').update), /release page/);
+  const caskUpdate = withUpdate('available', { homebrew: true }).update;
+  assert.equal(updateAction(caskUpdate, repo).cmd, 'open-url');
+  assert.equal(updateMessage(caskUpdate), 'brew upgrade --cask ai-usagebar');
   assert.equal(updateMessage(withUpdate('failed', { error: 'offline' }).update), "Couldn't update: offline");
   assert.equal(updateMessage(withUpdate('failed', { error: 'HTTP 503', version: '' }).update), "Couldn't check: HTTP 503");
   assert.equal(updateMessage(null), '');
@@ -2971,4 +3008,24 @@ console.log('ok');
     ['personal', 'work'],
   );
   assert.equal(groupDisplayName(groups[1], payload.providers), 'Solo');
+}
+
+// --- [tray] width and each style's own width ---------------------------------
+{
+  assert.equal(parseHostPayload({}).popoverWidth, null);
+  assert.equal(parseHostPayload({ popover_width: 337 }).popoverWidth, 337);
+  // A hand-edited 0 is a set width like any other: the host draws it at the lower limit, so
+  // the control must not read it as "unset".
+  assert.equal(parseHostPayload({ popover_width: 0 }).popoverWidth, 0);
+  // Anything that is not a u16 is "unset", never a width to draw.
+  for (const width of [65536, -1, 350.5, '350', true, {}, null]) {
+    assert.equal(parseHostPayload({ popover_width: width }).popoverWidth, null);
+  }
+  // The host names both styles' own widths; without them the hosts' constants stand in.
+  assert.deepEqual(parseHostPayload({}).popoverWidthDefaults, { classic: 300, native: 390 });
+  assert.deepEqual(parseHostPayload({ os: 'macos' }).popoverWidthDefaults, { classic: 320, native: 390 });
+  assert.deepEqual(parseHostPayload({ popover_width_defaults: [350, 440] }).popoverWidthDefaults, { classic: 350, native: 440 });
+  assert.deepEqual(parseHostPayload({ popover_width_defaults: [0, 99999] }).popoverWidthDefaults, { classic: 300, native: 390 });
+  assert.equal(parseHostPayload({}).popoverWidthError, '');
+  assert.equal(parseHostPayload({ popover_width_error: 'Could not save' }).popoverWidthError, 'Could not save');
 }

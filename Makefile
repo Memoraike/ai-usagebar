@@ -64,6 +64,11 @@ test:
 	$(MAKE) plugin-test
 	$(MAKE) mint-test
 	$(MAKE) macos-package-test
+	$(MAKE) wsl-recipe-test
+
+.PHONY: wsl-recipe-test
+wsl-recipe-test:
+	python3 scripts/test-wsl-recipe.py
 
 # The provider status mark matches status-page components by exact name, so a
 # renamed component stops marking its provider without any error. This asks the
@@ -113,6 +118,7 @@ desktop-test:
 	node gnome-extension/report-model.test.mjs
 	node gnome-extension/prefs.test.mjs
 	node gnome-extension/terminal.test.mjs
+	node gnome-extension-legacy/legacy-parity.test.mjs
 	node kde-plasmoid/plasmoid-logic.test.mjs
 	node windows/popover/popover.test.mjs
 
