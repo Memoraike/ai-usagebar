@@ -108,6 +108,41 @@ func testTomlParsing() {
     assertEqual(tomlValueInText(commented, section: "anthropic", key: "show_default_account"), "true",
                 "bare bool with inline comment")
 
+    for newline in ["\n", "\r\n"] {
+        let annotated = [
+            "[openai] # Named accounts only",
+            "show_default_account = false # Keep the default out",
+            "[grok] # A quoted hash is part of the value",
+            "api_key = \"test#key\" # Trailing comment",
+            "[novita] # Environment override",
+            "api_key_env = 'TEST_NOVITA_KEY' # Trailing comment",
+            "[ui] # Overview preferences",
+            "overview_menubar_max = 7 # Numeric setting",
+            "overview_vendors = [\"openai#work\", 'novita'] # Ordered subset",
+        ].joined(separator: newline)
+        assertEqual(tomlValueInText(annotated, section: "openai", key: "show_default_account"), "false",
+                    "commented header preserves account visibility with LF or CRLF")
+        assertEqual(tomlValueInText(annotated, section: "grok", key: "api_key"), "test#key",
+                    "header comments do not remove quoted hashes")
+        assertEqual(tomlValueInText(annotated, section: "novita", key: "api_key_env"), "TEST_NOVITA_KEY",
+                    "commented header preserves the environment override")
+        assertEqual(tomlValueInText(annotated, section: "ui", key: "overview_menubar_max"), "7",
+                    "commented header preserves numeric Overview preferences")
+        assertEqual(tomlStringArrayInText(annotated, section: "ui", key: "overview_vendors"),
+                    ["openai#work", "novita"], "array parsing still preserves quoted hashes")
+
+        let nested = [
+            "[openai] # No setting here",
+            "# show_default_account = false",
+            "[[openai.accounts]] # Separate account table",
+            "show_default_account = false",
+            "[grok] # Separate provider",
+            "show_default_account = false",
+        ].joined(separator: newline)
+        assertNil(tomlValueInText(nested, section: "openai", key: "show_default_account"),
+                  "comments and child or unrelated tables cannot supply a parent setting")
+    }
+
     // Quoted string still works (api_key).
     let quoted = """
     [grok]
@@ -1490,7 +1525,10 @@ func testCodexAccounts() {
             enabled: enabled, configured: configured, needsCredential: true, env: "", login: "codex login")]
     }
     let ready = catalog(enabled: true, configured: true)
-    let entries = vendorEntries(active: "overview", catalog: ready, codexLabels: { labels })
+    // `[openai] show_default_account` comes from the test, never from the real config.
+    let unset: (String) -> String? = { _ in nil }
+    let entries = vendorEntries(active: "overview", catalog: ready, codexLabels: { labels },
+                                showDefaultSetting: unset)
     let ids = entries.map { $0.id }
     assertEqual(ids, ["openai", "openai@work", "openai@personal"], "selector includes default and named Codex accounts")
     assertEqual(entries.map { $0.name }, ["Codex", "Codex · work", "Codex · personal"], "names come from catalog")
@@ -1499,6 +1537,27 @@ func testCodexAccounts() {
                 ["openai@work", "openai@personal"], "named accounts need no default login")
     assertEqual(vendorEntries(active: "openai", catalog: catalog(enabled: true, configured: false),
                              codexLabels: { [] }).map { $0.id }, ["openai"], "active default remains visible")
+    // `show_default_account = false` leaves the unnamed entry out once there are
+    // named accounts, as Rust's tabs do, and is ignored without them (#697).
+    let hidden: (String) -> String? = { $0 == "openai" ? "false" : nil }
+    assertEqual(vendorEntries(active: "overview", catalog: ready, codexLabels: { labels },
+                              showDefaultSetting: hidden).map { $0.id },
+                ["openai@work", "openai@personal"], "show_default_account = false hides the default Codex entry")
+    assertEqual(vendorEntries(active: "overview", catalog: ready, codexLabels: { [] },
+                              showDefaultSetting: hidden).map { $0.id },
+                ["openai"], "show_default_account = false is ignored without named Codex accounts")
+    for header in ["[openai]", "[openai] # Work accounts"] {
+        for newline in ["\n", "\r\n"] {
+            let text = [header, "show_default_account = false"].joined(separator: newline)
+            let parsed: (String) -> String? = {
+                tomlValueInText(text, section: $0, key: "show_default_account")
+            }
+            assertEqual(vendorEntries(active: "overview", catalog: ready, codexLabels: { labels },
+                                      showDefaultSetting: parsed).map { $0.id },
+                        ["openai@work", "openai@personal"],
+                        "real TOML parsing keeps the default Codex account hidden across line endings and header comments")
+        }
+    }
     let disabled = catalog(enabled: false, configured: true)
     assertEqual(vendorEntries(active: "openai@work", catalog: disabled, codexLabels: { labels }).count,
                 0, "disabled Codex exposes no accounts")

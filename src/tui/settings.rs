@@ -25,10 +25,10 @@ use std::io::BufRead;
 use std::path::{Path, PathBuf};
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::Modifier;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Paragraph};
+use ratatui::widgets::{Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
 use ratatui_bubbletea_theme::BubbleTheme;
 use serde::{Deserialize, Serialize};
 use toml_edit::{DocumentMut, value};
@@ -602,6 +602,31 @@ fn saved_status() -> String {
         crate::config::config_path_hint(),
         PERMS_NOTE
     )
+}
+
+/// Insert a complete terminal paste only into the focused credential field.
+/// Reject invalid input atomically, without executing any pasted control keys.
+pub fn handle_paste(state: &mut SettingsState, text: &str) {
+    const REJECTED: &str = "paste rejected: use a single-line key of at most 16 KiB";
+    if state.picker.is_some() || text.is_empty() {
+        return;
+    }
+    let Some(input) = state.focused_key_mut() else {
+        return;
+    };
+    if text.chars().any(char::is_control)
+        || text.len() > MAX_API_KEY_BYTES.saturating_sub(input.buf.len())
+    {
+        state.status = REJECTED.into();
+        return;
+    }
+    let byte_idx = input.char_to_byte(input.cursor);
+    input.buf.insert_str(byte_idx, text);
+    input.cursor += text.chars().count();
+    input.dirty = true;
+    if state.status == REJECTED {
+        state.status.clear();
+    }
 }
 
 /// Key map. Returns the action to perform after the keypress.
@@ -1705,7 +1730,7 @@ pub fn render(
     theme: &Theme,
     hits: &mut Vec<(SettingsRow, Rect)>,
 ) {
-    let modal = centered_rect(74, 88, area);
+    let modal = settings_rect(area);
     f.render_widget(Clear, modal);
 
     let bubble = bubble_theme(theme);
@@ -1713,11 +1738,15 @@ pub fn render(
     let inner = block.inner(modal);
     f.render_widget(block, modal);
 
-    // Body (everything but the pinned hint) + a 1-line hint footer.
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(0), Constraint::Length(1)])
-        .split(inner);
+    // Keep feedback and hints in view while editing a field far from Save.
+    // On a very short terminal leave room for at least one body row.
+    let status_height = u16::from(!state.status.is_empty() && inner.height >= 3);
+    let [body, status, footer] = Layout::vertical([
+        Constraint::Min(0),
+        Constraint::Length(status_height),
+        Constraint::Length(1),
+    ])
+    .areas(inner);
 
     // The body long outgrew every terminal once each provider got a row, so
     // the view follows the focus ring. Compute the offset up front: hit rects
@@ -1725,21 +1754,37 @@ pub fn render(
     // scroll offset), or a click selects the control `scroll` rows away from
     // the one the user sees.
     let layout = body_layout(KEY_VENDORS.len(), state.vendors.len(), state.accounts.len());
-    let total = layout.rows + usize::from(!state.status.is_empty());
-    let scroll = follow_focus_scroll(focus_line(state), total, chunks[0].height, state.scroll);
+    let total = layout.rows;
+    let scroll = follow_focus_scroll(focus_line(state), total, body.height, state.scroll);
     state.scroll = scroll;
+    let visible = usize::from(body.height);
+    if total > visible && visible > 0 && modal.width >= 2 {
+        let rail = Rect::new(modal.right() - 1, body.y, 1, body.height);
+        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+            .begin_symbol(None)
+            .end_symbol(None)
+            .track_symbol(Some("│"))
+            .track_style(bubble.border)
+            .thumb_symbol("┃")
+            .thumb_style(bubble.accent);
+        let mut position = ScrollbarState::new(total - visible + 1)
+            .viewport_content_length(visible)
+            .position(usize::from(scroll));
+        f.render_stateful_widget(scrollbar, rail, &mut position);
+    }
 
     // A row's on-screen y is the body top plus its line index minus the scroll
     // offset (each rendered line is exactly one row). Recorded alongside each
     // interactive row so a mouse click maps back to a focus target. Rows
     // scrolled past either edge of the body are not rendered and get no rect.
     let row_at = |line: usize| {
-        let top = chunks[0].y;
-        let bottom = top.saturating_add(chunks[0].height);
+        let top = body.y;
+        let bottom = top.saturating_add(body.height);
         let y = top.saturating_add(line as u16).checked_sub(scroll)?;
         (y >= top && y < bottom).then_some(Rect::new(inner.x, y, inner.width, 1))
     };
 
+    let body_hits_start = hits.len();
     // — Primary vendor + API keys header —
     let mut lines: Vec<Line> = vec![
         section_header("Primary vendor", "shown first on the bar / TUI", &bubble),
@@ -1869,24 +1914,30 @@ pub fn render(
     lines.push(notify_threshold_line(state, &bubble));
     lines.push(Line::from(""));
 
-    // — Save + status —
+    // — Save —
     if let Some(r) = row_at(lines.len()) {
         hits.push((SettingsRow::Focus(Focus::Save), r));
     }
     lines.push(save_line(state.focus == Focus::Save, &bubble));
-    if !state.status.is_empty() {
+    if status.height > 0 {
         let ok = state.status.starts_with("saved");
         let mark = if ok { "  ✓ " } else { "  ✗ " };
         let style = if ok { bubble.accent } else { bubble.selected };
-        lines.push(Line::from(vec![
+        let message = Line::from(vec![
             Span::styled(mark, style.add_modifier(Modifier::BOLD)),
             Span::styled(state.status.clone(), bubble.muted),
-        ]));
+        ]);
+        f.render_widget(Paragraph::new(message), status);
     }
 
     // The view follows the focus ring; `scroll` was computed (and persisted
     // into the state) before the hit rects were recorded.
-    f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), chunks[0]);
+    f.render_widget(Paragraph::new(lines).scroll((scroll, 0)), body);
+    // Some controls start beyond the visible text in a narrow modal.
+    for (_, rect) in &mut hits[body_hits_start..] {
+        *rect = rect.intersection(body);
+    }
+    hits.retain(|(_, rect)| !rect.is_empty());
 
     // Context-aware hint footer.
     /// One hint segment: the key label, its description, and the synthetic key a
@@ -1962,26 +2013,27 @@ pub fn render(
         ],
     };
     let hint = bubble.help_line(segments.iter().map(|(key, desc, _)| (*key, *desc)));
-    f.render_widget(Paragraph::new(hint), chunks[1]);
+    f.render_widget(Paragraph::new(hint), footer);
 
     // Help draws each segment as "key description" joined by " • " (3 cells,
     // same separator the main footer replicates for its click targets), left
     // aligned from the row's first cell. Record the same cells for segments
     // with a click payload, clipped to the visible row width.
-    let right = chunks[1].x.saturating_add(chunks[1].width);
-    let mut x = chunks[1].x;
+    let right = footer.right();
+    let mut x = footer.x;
     for (key, desc, action) in segments {
         let width = (crate::display::text_width(key) as u16)
             .saturating_add(1)
             .saturating_add(crate::display::text_width(desc) as u16);
         if let Some((code, mods)) = action
             && x < right
+            && footer.height > 0
         {
             let visible = width.min(right.saturating_sub(x));
             if visible > 0 {
                 hits.push((
                     SettingsRow::HintKey(*code, *mods),
-                    Rect::new(x, chunks[1].y, visible, 1),
+                    Rect::new(x, footer.y, visible, 1),
                 ));
             }
         }
@@ -1991,7 +2043,7 @@ pub fn render(
     // The primary-vendor picker floats over the body when open, drawn last so
     // it lands on top of everything already rendered.
     if state.picker.is_some() {
-        render_primary_picker(f, state, &bubble, chunks[0], hits);
+        render_primary_picker(f, state, &bubble, body, hits);
     }
 }
 
@@ -2010,17 +2062,22 @@ fn render_primary_picker(
         return;
     }
     let pad = primary_name_pad(state) as usize;
-    let width = u16::try_from(pad + 6).unwrap_or(u16::MAX).min(body.width);
-    if width < 4 {
+    let offset_x = if body.width >= 6 { 2 } else { 0 };
+    let offset_y = if body.height >= 5 { 2 } else { 0 };
+    let width = u16::try_from(pad + 6)
+        .unwrap_or(u16::MAX)
+        .min(body.width - offset_x);
+    let height = u16::try_from(count + 2)
+        .unwrap_or(u16::MAX)
+        .min(body.height - offset_y);
+    if width < 4 || height < 3 {
         return;
     }
-    // Anchor under the radio row (body line 1), capped to the body bottom.
-    let height = (count as u16 + 2)
-        .min(body.bottom().saturating_sub(body.y + 2))
-        .max(3);
+    // Anchor under the radio row when the body has room. On a short body,
+    // overlay that row too so the picker cannot spill through the footer.
     let area = Rect::new(
-        body.x.saturating_add(2),
-        body.y.saturating_add(2),
+        body.x.saturating_add(offset_x),
+        body.y.saturating_add(offset_y),
         width,
         height,
     );
@@ -2321,10 +2378,10 @@ fn save_line(focused: bool, theme: &BubbleTheme) -> Line<'static> {
     ])
 }
 
-/// Center a rectangle of `percent_x * percent_y` over `r`.
-fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
-    let popup_h = (r.height * percent_y) / 100;
-    let popup_w = (r.width * percent_x) / 100;
+/// Keep the settings controls usable on small terminals and near each other on wide ones.
+fn settings_rect(r: Rect) -> Rect {
+    let popup_h = (u32::from(r.height) * 88 / 100) as u16;
+    let popup_w = r.width.saturating_sub(2).min(88);
     Rect {
         x: r.x + (r.width - popup_w) / 2,
         y: r.y + (r.height - popup_h) / 2,
@@ -3482,6 +3539,195 @@ api_key_env = "OPENROUTER_WORK_API_KEY"
     }
 
     #[test]
+    fn paste_inserts_at_unicode_cursor_without_revealing_or_changing_other_fields() {
+        let mut s = blank_state(VendorId::Anthropic);
+        let i = key_index(VendorId::Grok);
+        s.focus = Focus::Key(i);
+        s.keys[i] = KeyInput::from_config(Some("α尾"));
+        s.keys[i].move_left();
+        handle_paste(&mut s, "test-🔑");
+        assert_eq!(s.keys[i].buf, "αtest-🔑尾");
+        assert_eq!(s.keys[i].cursor, 7);
+        assert!(s.keys[i].dirty);
+        assert_eq!(s.keys[i].display(), "•".repeat(8));
+        assert!(
+            s.keys
+                .iter()
+                .enumerate()
+                .all(|(j, key)| j == i || !key.dirty)
+        );
+        assert!(s.vendors.iter().all(|vendor| !vendor.dirty));
+        assert!(s.status.is_empty());
+
+        // Explicit reveal remains controlled by the existing Ctrl-V binding.
+        handle_key(&mut s, KeyCode::Char('v'), KeyModifiers::CONTROL);
+        handle_paste(&mut s, "z");
+        assert!(s.keys[i].revealed);
+        assert_eq!(s.keys[i].buf, "αtest-🔑z尾");
+    }
+
+    #[test]
+    fn paste_rejects_empty_controls_and_oversized_values_atomically() {
+        let mut s = blank_state(VendorId::Anthropic);
+        s.focus = Focus::Key(0);
+        for text in [
+            "",
+            "test\nkey",
+            "test\r\n",
+            "test\tkey",
+            "test\0key",
+            "\u{1b}q",
+            "\u{7f}",
+            "\u{85}",
+        ] {
+            s.keys[0] = KeyInput::from_config(Some("keep"));
+            s.keys[0].move_left();
+            s.status.clear();
+            handle_paste(&mut s, text);
+            assert_eq!(s.keys[0].buf, "keep");
+            assert_eq!(s.keys[0].cursor, 3);
+            assert!(!s.keys[0].dirty);
+            if text.is_empty() {
+                assert!(s.status.is_empty());
+            } else {
+                assert!(s.status.starts_with("paste rejected:"));
+                assert!(!s.status.contains(text));
+            }
+        }
+
+        s.keys[0] = KeyInput::from_config(Some("é"));
+        handle_paste(&mut s, &"x".repeat(MAX_API_KEY_BYTES - 1));
+        assert_eq!(s.keys[0].buf, "é", "the limit counts existing UTF-8 bytes");
+        assert!(!s.keys[0].dirty);
+        assert!(s.status.starts_with("paste rejected:"));
+        handle_paste(&mut s, &"x".repeat(MAX_API_KEY_BYTES - 2));
+        assert_eq!(s.keys[0].buf.len(), MAX_API_KEY_BYTES);
+        assert!(
+            s.status.is_empty(),
+            "a valid paste clears its rejection feedback"
+        );
+        let cursor = s.keys[0].cursor;
+        handle_paste(&mut s, "x");
+        assert_eq!(s.keys[0].buf.len(), MAX_API_KEY_BYTES);
+        assert_eq!(s.keys[0].cursor, cursor);
+
+        s.keys[0] = KeyInput::default();
+        s.status = "save failed: fixture error".into();
+        handle_paste(&mut s, "test-key");
+        assert_eq!(s.status, "save failed: fixture error");
+    }
+
+    #[test]
+    fn paste_is_ignored_outside_key_fields_and_while_picker_is_open() {
+        let mut s = blank_state(VendorId::Anthropic);
+        for focus in [
+            Focus::Primary,
+            Focus::Vendor(0),
+            Focus::Account(0),
+            Focus::NotifyEnabled,
+            Focus::NotifyThreshold,
+            Focus::Save,
+            Focus::Key(usize::MAX),
+        ] {
+            s.focus = focus;
+            handle_paste(&mut s, "sqrc 12");
+        }
+        s.focus = Focus::Key(0);
+        s.picker = Some(PrimaryPicker::default());
+        handle_paste(&mut s, "test-key");
+        assert!(s.picker.is_some());
+        assert!(s.keys.iter().all(|key| key.buf.is_empty() && !key.dirty));
+        assert_eq!(s.primary, VendorId::Anthropic);
+        assert!(s.vendors.iter().all(|vendor| !vendor.dirty));
+        assert!(s.notify_enabled);
+        assert!(!s.notify_enabled_dirty);
+        assert_eq!(s.notify_threshold.buf, "97");
+        assert!(!s.notify_threshold.dirty);
+        assert!(s.status.is_empty());
+    }
+
+    #[test]
+    fn compact_settings_show_paste_rejection_without_hiding_key_or_footer() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut state = blank_state(VendorId::Anthropic);
+        state.focus = Focus::Key(0);
+        handle_paste(&mut state, "invalid\nkey");
+        let mut terminal = Terminal::new(TestBackend::new(85, 18)).unwrap();
+        let mut hits = Vec::new();
+        terminal
+            .draw(|f| render(f, f.area(), &mut state, &Theme::default(), &mut hits))
+            .unwrap();
+        let rendered = buffer_text(terminal.backend().buffer());
+        assert!(
+            rendered.iter().any(|line| line.contains("paste rejected:")),
+            "the rejection must be visible while editing the key"
+        );
+        assert!(
+            hits.iter()
+                .any(|(row, _)| matches!(row, SettingsRow::Focus(Focus::Key(0))))
+        );
+        let save_hint = |hits: &[(SettingsRow, Rect)]| {
+            hits.iter()
+                .find_map(|(row, rect)| {
+                    matches!(
+                        row,
+                        SettingsRow::HintKey(KeyCode::Char('s'), KeyModifiers::CONTROL)
+                    )
+                    .then_some(*rect)
+                })
+                .expect("the Save hint remains clickable")
+        };
+        let save_rect = save_hint(&hits);
+
+        // Moving deeper into the form keeps both the focused row and the
+        // warning visible. A valid paste removes the warning, not the footer.
+        let last_key = KEY_VENDORS.len() - 1;
+        state.focus = Focus::Key(last_key);
+        for has_warning in [true, false] {
+            if !has_warning {
+                handle_paste(&mut state, "test-key");
+            }
+            hits.clear();
+            terminal
+                .draw(|f| render(f, f.area(), &mut state, &Theme::default(), &mut hits))
+                .unwrap();
+            assert!(state.scroll > 0);
+            assert_eq!(save_hint(&hits), save_rect);
+            assert!(hits.iter().any(|(row, _)| {
+                matches!(row, SettingsRow::Focus(Focus::Key(i)) if *i == last_key)
+            }));
+            assert_eq!(
+                buffer_text(terminal.backend().buffer())
+                    .iter()
+                    .any(|line| line.contains("paste rejected:")),
+                has_warning
+            );
+        }
+    }
+
+    #[test]
+    fn status_never_takes_the_only_visible_body_row() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut state = blank_state(VendorId::Anthropic);
+        state.focus = Focus::Key(0);
+        handle_paste(&mut state, "invalid\nkey");
+        for height in [1, 5] {
+            let mut terminal = Terminal::new(TestBackend::new(85, height)).unwrap();
+            let mut hits = Vec::new();
+            terminal
+                .draw(|f| render(f, f.area(), &mut state, &Theme::default(), &mut hits))
+                .unwrap();
+            assert_eq!(
+                hits.iter()
+                    .any(|(row, _)| matches!(row, SettingsRow::Focus(Focus::Key(0)))),
+                height > 1
+            );
+        }
+    }
+
+    #[test]
     fn ctrl_v_toggles_reveal_on_focused_key_field() {
         let mut s = blank_state(VendorId::Anthropic);
         let zi = key_index(VendorId::Zai);
@@ -4050,6 +4296,35 @@ enabled = true
 
     /// The focused primary radio renders ◀ name ▶: those arrow cells become
     /// click targets that step the vendor radio both ways.
+    #[test]
+    fn narrow_settings_do_not_make_clipped_provider_switches_clickable() {
+        use ratatui::{Terminal, backend::TestBackend};
+
+        let mut state = blank_state(VendorId::Anthropic);
+        state.focus = Focus::Vendor(0);
+        let mut terminal = Terminal::new(TestBackend::new(16, 12)).unwrap();
+        let mut hits = Vec::new();
+        terminal
+            .draw(|frame| {
+                render(
+                    frame,
+                    frame.area(),
+                    &mut state,
+                    &Theme::default(),
+                    &mut hits,
+                )
+            })
+            .unwrap();
+        assert!(hits.iter().any(|(row, rect)| {
+            matches!(row, SettingsRow::Focus(Focus::Vendor(0))) && rect.width > 0
+        }));
+        assert!(
+            !hits
+                .iter()
+                .any(|(row, _)| { matches!(row, SettingsRow::Switch(Focus::Vendor(0), _, _)) })
+        );
+    }
+
     #[test]
     fn render_records_primary_arrow_cells_when_focused() {
         use ratatui::Terminal;

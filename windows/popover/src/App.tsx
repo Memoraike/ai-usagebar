@@ -8,6 +8,7 @@ import { UpdateDialog } from "@/components/UpdateDialog";
 import type { Layout, Screen } from "@/lib/types";
 import { LanguageProvider } from "@/lib/i18n";
 import { cardImagePng, createCopyRegistry, findCardElement, type CopyRegistry } from "@/lib/cardImage";
+import { usePopoverShortcut } from "@/lib/popoverShortcut";
 import { PopoverActionsProvider, providerFocusTarget, type PopoverActions } from "@/lib/popoverActions";
 import { m } from "@/paraglide/messages.js";
 import { cn } from "@/lib/utils";
@@ -36,6 +37,7 @@ import {
   providerGroups,
   providerIconId,
   resolvedTheme,
+  themeCommand,
   rowKey,
   saveLayout,
   seedStars,
@@ -222,7 +224,7 @@ export default function App() {
     // including a System theme flipping with the OS, which moves no height to report.
     const apply = () => {
       applyTheme(layout.theme);
-      sendCommand("resize", { theme: resolvedTheme(layout.theme), style: layout.popoverStyle });
+      sendCommand("resize", { ...themeCommand(layout.theme), style: layout.popoverStyle });
     };
     apply();
     const media = window.matchMedia("(prefers-color-scheme: dark)");
@@ -366,7 +368,7 @@ export default function App() {
       const height = measured > 0 ? Math.max(measured, 360) : measured;
       if (height <= 0 || height === last) return;
       last = height;
-      sendCommand("resize", { height, theme: resolvedTheme(layout.theme), style: layout.popoverStyle });
+      sendCommand("resize", { height, ...themeCommand(layout.theme), style: layout.popoverStyle });
     };
     const schedule = () => {
       if (frame === 0) frame = window.setTimeout(report, 0);
@@ -408,6 +410,12 @@ export default function App() {
   useEffect(() => {
     document.addEventListener("keydown", onKeyDown);
     return () => document.removeEventListener("keydown", onKeyDown);
+  });
+
+  usePopoverShortcut(payload.os, !locked, (target) => {
+    if (target !== "settings") return false;
+    if (screen !== "settings") go("settings");
+    return true;
   });
 
   function toggleShowAs() {
@@ -632,6 +640,7 @@ export default function App() {
                 layout={layout}
                 nowMs={nowMs}
                 payload={payload}
+                shortcutsEnabled={!locked}
                 onCustomizeProvider={(id) => openProvider(id, "dashboard")}
                 onCopyImage={copyCardAsImage}
                 onDismissHint={() => commit({ ...layout, hintDismissed: true })}

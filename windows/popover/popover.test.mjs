@@ -72,6 +72,7 @@ import {
   metricCount,
   sendCommand,
   resolvedTheme,
+  themeCommand,
   emptyPayload,
   pace,
   paceText,
@@ -82,6 +83,9 @@ import {
   prettyMetricLabel,
   shortcutFromKeyEvent,
   displayShortcut,
+  popoverShortcut,
+  tabShortcutDigit,
+  shortcutBlocked,
   defaultStars,
   toggleStar,
   metricRowKey,
@@ -1142,6 +1146,62 @@ assert.equal(resetAlternate(badStampRow, 'exact', resetNow, utc), '');
   assert.equal(displayShortcut(undefined, 'macos'), '');
 }
 
+// --- popoverShortcut --------------------------------------------------------------
+
+{
+  const chord = (key, code, mods = {}) => ({
+    key, code, metaKey: true, ctrlKey: false, altKey: false, shiftKey: false, ...mods,
+  });
+  assert.equal(popoverShortcut(chord(',', 'Comma'), 'macos'), 'settings');
+  assert.equal(popoverShortcut(chord('1', 'Digit1'), 'macos'), 0);
+  assert.equal(popoverShortcut(chord('9', 'Digit9'), 'macos'), 8);
+  assert.equal(popoverShortcut(chord('&', 'Digit1'), 'macos'), 0, 'AZERTY');
+  assert.equal(popoverShortcut(chord(',', 'KeyM'), 'macos'), 'settings', 'comma by character');
+  assert.equal(popoverShortcut(chord('0', 'Digit0'), 'macos'), null);
+  assert.equal(popoverShortcut(chord(',', 'Comma', { isComposing: true }), 'macos'), null);
+  assert.equal(popoverShortcut(chord('1', 'Digit1', { repeat: true }), 'macos'), null);
+  assert.equal(popoverShortcut(chord('1', 'Digit1', {
+    target: { isContentEditable: true, closest: () => null },
+  }), 'macos'), null);
+  const control = (tag) => ({
+    closest: (selector) => selector.split(', ').includes(tag) ? {} : null,
+  });
+  for (const tag of ['input', 'textarea', 'select', '[role="textbox"]', '[role="combobox"]']) {
+    assert.equal(popoverShortcut(chord(',', 'Comma', { target: control(tag) }), 'macos'), null, tag);
+  }
+  assert.equal(popoverShortcut(chord('1', 'Digit1', { target: control('button') }), 'macos'), 0);
+  for (const mods of [{ metaKey: false }, { ctrlKey: true }, { altKey: true }, { shiftKey: true }]) {
+    assert.equal(popoverShortcut(chord(',', 'Comma', mods), 'macos'), null);
+    assert.equal(popoverShortcut(chord('1', 'Digit1', mods), 'macos'), null);
+  }
+  for (const os of ['windows', 'linux', '']) {
+    assert.equal(popoverShortcut(chord(',', 'Comma'), os), null);
+    assert.equal(popoverShortcut(chord('1', 'Digit1'), os), null);
+  }
+  assert.equal(popoverShortcut(null, 'macos'), null);
+
+  assert.equal(tabShortcutDigit(0, 'macos'), '1');
+  assert.equal(tabShortcutDigit(8, 'macos'), '9');
+  assert.equal(tabShortcutDigit(9, 'macos'), '');
+  assert.equal(tabShortcutDigit(0, 'windows'), '');
+
+  // Every Radix surface in components/ui that can be open, plus the recorder.
+  let asked = '';
+  assert.equal(shortcutBlocked({ querySelector: (selector) => { asked = selector; return {}; } }), true);
+  assert.equal(shortcutBlocked({ querySelector: () => null }), false);
+  for (const slot of ['popover-content', 'dropdown-menu-content', 'dropdown-menu-sub-content', 'select-content', 'dialog-content']) {
+    assert.ok(asked.includes(`[data-slot="${slot}"][data-state="open"]`), slot);
+  }
+  assert.ok(asked.includes('[data-recording]'));
+  assert.ok(!asked.includes('tooltip-content'), 'a hover hint never blocks a shortcut');
+
+  // No DOM runner here: pin the capture phase and the hint's platform gate.
+  const hook = readFileSync(new URL('./src/lib/popoverShortcut.ts', import.meta.url), 'utf8');
+  assert.match(hook, /document\.addEventListener\("keydown", onKeyDown, true\)/);
+  const chrome = readFileSync(new URL('./src/components/Chrome.tsx', import.meta.url), 'utf8');
+  assert.match(chrome, /shortcut=\{payload\.os === "macos" \? "⌘," : undefined\}/);
+}
+
 // --- ShortcutRecorder wiring guard -----------------------------------------------
 // The macOS tray is a WKWebView, and WebKit does not focus a <button> when it is
 // clicked (WebKit bug 22261), so the recorder must capture the chord on `document`
@@ -1854,6 +1914,28 @@ assert.equal(resolvedTheme('light'), 'light');
 }
 // without a window, "system" resolves to light
 assert.equal(resolvedTheme('system'), 'light');
+
+// --- themeCommand ---------------------------------------------
+// The macOS host pins the window's appearance to `theme`, and WKWebView reads
+// prefers-color-scheme from that window. Once pinned, "system" resolved to the
+// pin forever, so System must say so and let the host unpin.
+{
+  let received;
+  globalThis.window = {
+    matchMedia: () => ({ matches: true }),
+    ipc: { postMessage: (json) => { received = JSON.parse(json); } },
+  };
+  try {
+    assert.deepEqual(themeCommand('light'), { theme: 'light', system: false });
+    assert.deepEqual(themeCommand('dark'), { theme: 'dark', system: false });
+    assert.deepEqual(themeCommand('system'), { theme: 'dark', system: true });
+    assert.deepEqual(themeCommand('bogus'), { theme: 'dark', system: true });
+    sendCommand('resize', { ...themeCommand('system'), style: 'classic' });
+    assert.deepEqual(received, { cmd: 'resize', theme: 'dark', system: true, style: 'classic' });
+  } finally {
+    delete globalThis.window;
+  }
+}
 
 {
   const layout = emptyLayout();

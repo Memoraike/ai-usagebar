@@ -970,40 +970,54 @@ func configPathTOML() -> String {
     return "\(NSHomeDirectory())/.config/ai-usagebar/config.toml"
 }
 
+/// Strip a line comment while preserving hashes inside quoted TOML values.
+func tomlLineWithoutComment(_ line: String) -> String {
+    var result = ""
+    var quote: Character?
+    var escaped = false
+    for ch in line {
+        if let active = quote {
+            result.append(ch)
+            if active == "\"", escaped {
+                escaped = false
+            } else if active == "\"", ch == "\\" {
+                escaped = true
+            } else if ch == active {
+                quote = nil
+            }
+        } else if ch == "#" {
+            break
+        } else {
+            result.append(ch)
+            if ch == "\"" || ch == "'" { quote = ch }
+        }
+    }
+    return result
+}
+
 /// Read a single `key` under `[section]` from TOML text. Pure (no filesystem)
 /// so key parsing is testable. Handles quoted strings, bare booleans
 /// (`show_default_account = true`), inline comments, and `api_key_env`.
 func tomlValueInText(_ text: String, section: String, key: String) -> String? {
     var inSection = false
-    for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
-        let line = String(raw).trimmingCharacters(in: .whitespaces)
+    for raw in text.components(separatedBy: .newlines) {
+        let line = tomlLineWithoutComment(raw).trimmingCharacters(in: .whitespaces)
         if line.hasPrefix("[") {
             inSection = line == "[\(section)]"
             continue
         }
-        guard inSection, !line.hasPrefix("#") else { continue }
+        guard inSection, !line.isEmpty else { continue }
         let parts = line.split(separator: "=", maxSplits: 1).map(String.init)
         guard parts.count == 2, parts[0].trimmingCharacters(in: .whitespaces) == key else { continue }
-        // A `#` starts a comment only outside quotes. Check for a quoted value
-        // first so `api_key = "sk-abc#def"` keeps its embedded `#` instead of
-        // being truncated into an unterminated string.
+        // Comment removal above preserves hashes inside quoted values.
         let value = parts[1].trimmingCharacters(in: .whitespaces)
         if let quote = value.first, quote == "\"" || quote == "'" {
             let content = value.dropFirst()
             guard let end = content.firstIndex(of: quote) else { continue }
             return String(content[..<end])
         }
-        // Unquoted value: strip a trailing inline comment —
-        // `show_default_account = true # per-account` is a bare boolean,
-        // not a string starting with '#'.
-        var bare = value
-        if let hash = bare.firstIndex(of: "#") {
-            bare = String(bare[..<hash]).trimmingCharacters(in: .whitespaces)
-        }
-        // Bare tokens (booleans, numbers) reach here. Only `true`/`false` are
-        // meaningful for the keys this reader serves; everything else is left
-        // for the caller to ignore.
-        return bare
+        // Leave bare booleans and numbers for the caller to interpret.
+        return value
     }
     return nil
 }
@@ -1012,30 +1026,6 @@ func tomlValueInText(_ text: String, section: String, key: String) -> String? {
 /// native app is a single dependency-free Swift file), but accepts multiline
 /// arrays and rejects malformed values instead of silently widening Overview.
 func tomlStringArrayInText(_ text: String, section: String, key: String) -> [String]? {
-    func withoutComment(_ line: String) -> String {
-        var result = ""
-        var quote: Character?
-        var escaped = false
-        for ch in line {
-            if let active = quote {
-                result.append(ch)
-                if active == "\"", escaped {
-                    escaped = false
-                } else if active == "\"", ch == "\\" {
-                    escaped = true
-                } else if ch == active {
-                    quote = nil
-                }
-            } else if ch == "#" {
-                break
-            } else {
-                result.append(ch)
-                if ch == "\"" || ch == "'" { quote = ch }
-            }
-        }
-        return result
-    }
-
     func hasClosingBracket(_ value: String) -> Bool {
         var quote: Character?
         var escaped = false
@@ -1060,7 +1050,7 @@ func tomlStringArrayInText(_ text: String, section: String, key: String) -> [Str
     var inSection = false
     var rawValue: String?
     for rawLine in text.components(separatedBy: .newlines) {
-        let line = withoutComment(rawLine).trimmingCharacters(in: .whitespaces)
+        let line = tomlLineWithoutComment(rawLine).trimmingCharacters(in: .whitespaces)
         if let current = rawValue {
             let joined = current + " " + line
             rawValue = joined
@@ -1367,15 +1357,20 @@ func filterOverviewEntries(_ entries: [MenuEntry], requested: [String]?) -> [Men
 
 /// The selectable entries, in menu order: every enabled+configured vendor,
 /// with Claude, Codex and the API-key vendors expanded into named accounts.
-/// Claude and the API-key vendors honor `show_default_account`. `active` stays listed even when
+/// Every vendor with named accounts honors `show_default_account`. `active` stays listed even when
 /// unconfigured — same rule the per-vendor list always had.
+/// `showDefaultSetting` reads one section's `show_default_account` from the config, so a test
+/// can supply its own.
 func vendorEntries(active: String,
                    usageAccounts: [UsageAccount]? = nil,
                    catalog: [VendorCatalogEntry] = vendorCatalog,
                    codexLabels: () -> [String] = codexAccountLabels,
                    copilotLabels: () -> [String] = copilotAccountLabels,
                    devinLabels: () -> [String] = devinAccountLabels,
-                   apiKeyLabels: (String) -> [String] = apiKeyAccountLabels) -> [MenuEntry] {
+                   apiKeyLabels: (String) -> [String] = apiKeyAccountLabels,
+                   showDefaultSetting: (String) -> String? = {
+                       configValueTOML($0, "show_default_account")
+                   }) -> [MenuEntry] {
     var out: [MenuEntry] = []
     for v in catalog where v.enabled {
         if v.id == "anthropic" {
@@ -1386,29 +1381,33 @@ func vendorEntries(active: String,
                 UsageAccount(label: $0, desktop: false)
             }
             let showDefault = showDefaultAccount(
-                configValue: configValueTOML("anthropic", "show_default_account"),
+                configValue: showDefaultSetting("anthropic"),
                 hasAccounts: !accounts.isEmpty)
             if showDefault && (v.id == active || v.configured) {
                 out.append(MenuEntry(id: v.id, name: v.name))
             }
             out.append(contentsOf: claudeAccountMenuEntries(accounts))
         } else if v.id == "openai" {
-            // Named auth files work independently of the default Codex login.
-            // Codex has no show_default_account option: keep the existing
-            // default-entry visibility rule, then append every named account.
-            if v.id == active || v.configured {
+            // Named auth files work independently of the default Codex login,
+            // which `show_default_account = false` hides once there are named
+            // accounts, as Rust's tabs do.
+            let labels = codexLabels()
+            let showDefault = showDefaultAccount(
+                configValue: showDefaultSetting("openai"),
+                hasAccounts: !labels.isEmpty)
+            if showDefault && (v.id == active || v.configured) {
                 out.append(MenuEntry(id: v.id, name: v.name))
             }
-            out.append(contentsOf: codexLabels().map {
+            out.append(contentsOf: labels.map {
                 MenuEntry(id: "openai@" + $0, name: "\(v.name) · \($0)")
             })
         } else if v.id == "copilot" {
-            // Unlike Codex, Copilot does have show_default_account: the
+            // Like Codex, Copilot has show_default_account: the
             // unnamed entry is the active `gh` account, which duplicates
             // whichever named account happens to be active.
             let labels = copilotLabels()
             let showDefault = showDefaultAccount(
-                configValue: configValueTOML("copilot", "show_default_account"),
+                configValue: showDefaultSetting("copilot"),
                 hasAccounts: !labels.isEmpty)
             if showDefault && (v.id == active || v.configured) {
                 out.append(MenuEntry(id: v.id, name: v.name))
@@ -1419,7 +1418,7 @@ func vendorEntries(active: String,
         } else if v.id == "devin" {
             let labels = devinLabels()
             let showDefault = showDefaultAccount(
-                configValue: configValueTOML("devin", "show_default_account"),
+                configValue: showDefaultSetting("devin"),
                 hasAccounts: !labels.isEmpty)
             if showDefault && (v.id == active || v.configured) {
                 out.append(MenuEntry(id: v.id, name: v.name))
@@ -1430,7 +1429,7 @@ func vendorEntries(active: String,
         } else if API_KEY_ACCOUNT_VENDORS.contains(v.id) {
             let labels = apiKeyLabels(v.id)
             let showDefault = showDefaultAccount(
-                configValue: configValueTOML(v.id, "show_default_account"),
+                configValue: showDefaultSetting(v.id),
                 hasAccounts: !labels.isEmpty)
             if showDefault && (v.id == active || v.configured) {
                 out.append(MenuEntry(id: v.id, name: v.name))

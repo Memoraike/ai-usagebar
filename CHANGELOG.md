@@ -5,6 +5,217 @@
 - **Claude Code: recognize the plan from its profile when OAuth credentials omit it.**
   This prevents a verified Ultra account from showing a fabricated empty session.
 
+## [1.58.0] — 2026-12-07
+
+### Added
+
+- On macOS, with the popover focused, Cmd+, opens Settings and Cmd+1 to Cmd+9
+  select the Nth provider tab of the Native dashboard. The Options menu and the
+  tab tooltips show the keys. A Global Shortcut set to the same keys wins.
+
+- Set `DEEPSEEK_CURRENCY=CNY` or `USD` to choose the DeepSeek balance
+  currency explicitly. When unset, DeepSeek still prefers USD and falls
+  back to CNY (#740).
+
+- **The GNOME desktop widget can sit on any monitor and list every provider.**
+  A Monitor setting places it on the n-th monitor (0 keeps the primary, and an
+  absent monitor falls back to it). Layout → List stacks the chosen providers
+  instead of showing tabs; when they do not fit the monitor's height, the card
+  stops there and the list scrolls under the first header.
+
+### Fixed
+
+- The legacy macOS menu bar honors scalar config preferences, including
+  `show_default_account`, when TOML section headers have trailing comments
+  or the file uses Windows (CRLF) line endings.
+
+- `cargo binstall` selects macOS release archives on Macs. The CLI and TUI
+  installation instructions also select the binaries shipped in the Linux
+  archives.
+
+- **SuperGrok selects a current first-party Grok Build login.** Direct
+  billing calls ignore other tools' sign-ins and keep supporting Grok
+  Build's documented older login record. If neither first-party record is
+  available, ai-usagebar still tries the CLI's billing extension (#735).
+
+- Droid, Grok Bot and Model Studio honor rate limits when the cached reading
+  belongs to a previous login. Polls no longer extend the 429 cooldown after
+  switching accounts; usable readings still appear as stale.
+
+- **Synthetic, DeepRelay, Experiential Labs, MartLLM and Ollama keep cached
+  readings tied to the API key.** Replacing the key no longer displays the
+  previous key's reading, either fresh or as the stale fallback while the new
+  key fails. Failures with the same key still retain their last good reading,
+  marked stale. Readings cached before this change are fetched again once,
+  after any active rate-limit timer. A new key does not inherit the old key's
+  known rate-limit timer, and an unreadable Ollama cache no longer bypasses an
+  active one (#738).
+
+### Security
+
+- Require `serde_json` 1.0.157 or later for fixes to raw JSON validation
+  and stack exhaustion when parsing untrusted JSON
+  ([RUSTSEC-2026-0649](https://rustsec.org/advisories/RUSTSEC-2026-0649.html),
+  [RUSTSEC-2026-0650](https://rustsec.org/advisories/RUSTSEC-2026-0650.html)).
+
+## [1.57.2] — 2026-12-04
+
+### Fixed
+
+- The tray key-check regression waits for the first mock fetch to start
+  before reading its temporary config, avoiding Windows timing failures.
+
+- Tray builds resolve the popover directory from the current Cargo invocation
+  when a compiled build script is reused across checkouts sharing a target
+  directory, instead of building or watching assets in the previous checkout.
+
+- Codex reset countdowns no longer move forward when cached usage reports only
+  `reset_after_seconds`. Relative deadlines use the cached reading's timestamp
+  across session, weekly, code-review, and named limits, including stale fallback
+  and rate-limit backoff; explicit `reset_at` timestamps keep their priority.
+
+- The TUI accepts bracketed terminal pastes in focused API-key fields instead
+  of dropping them. Pasted text cannot trigger dashboard shortcuts or settings
+  actions. Invalid or oversized pastes leave the field unchanged and show why.
+
+- **DeepSeek, Z.AI, DeepInfra, Kilo, Novita, Moonshot and Lyceum keep cached
+  readings tied to the resolved API key.** Replacing the default key or a
+  named account's key no longer displays the previous key's reading, either
+  fresh or as the stale fallback while the new key fails. Failures with the
+  same key still retain their last good reading, marked stale. Readings cached
+  before this change are fetched again once. A new key does not inherit
+  the old key's known rate-limit timer (#728).
+
+## [1.57.1] — 2026-12-03
+
+### Changed
+
+- Update Clap to 4.6.10, rmcp to 3.12.1, and Wry to 0.57.4. Update the
+  pinned release action used to install `cross` (#715–#718).
+
+### Fixed
+
+- The macOS Swift test runner isolates the harness's home and runtime
+  environment, so local account preferences no longer make its tests fail.
+
+- Saving or enabling a provider in the macOS TUI no longer runs an unsupported
+  Waybar refresh signal. Best-effort Waybar refresh failures stay silent
+  instead of overwriting the terminal UI.
+
+- **Antigravity: untouched buckets with epoch-0 reset times no longer break
+  caching or stale fallback.** When a bucket is at 100% remaining, `agy` emits
+  `"1970-01-01T00:00:00Z"` (and `reset_in_seconds: 0` in the status line), which
+  made `expired_window` reject every cached `usage.json` as already rolled over
+  and turn transient `agy` failures into `oauth_fallback is disabled` errors for
+  the full cooldown. Non-positive reset timestamps now parse as unreported,
+  including in existing cached readings (#712).
+
+- The TUI keeps readings visible during refresh, but shows the provider error
+  when the provider no longer considers those readings usable (#720).
+
+- **OpenRouter keeps cached balances and usage tied to the resolved API key.**
+  Replacing the default key or a named account's key no longer displays the
+  previous key's reading or inherits its known rate-limit backoff. Failures
+  with the same key still retain its last good reading, marked stale.
+  Changing or removing the optional management key stops showing its
+  previously cached recent models (#721).
+
+- GNOME menus and the desktop widget label cached provider results. Menus say
+  when they last checked for usage rather than implying the data was refreshed
+  (#719).
+
+## [1.57.0] — 2026-12-02
+
+### Added
+
+- **The TUI follows live Omarchy palette changes.** It reloads the palette
+  while open, including in Settings, without launching a theme helper (#707).
+
+### Changed
+
+- Compact TUI layouts keep the active provider visible. Metric values sit
+  beside their labels, and Settings shows the current scroll position (#707).
+
+- Update the transitive `pin-project-lite` dependency to 0.2.19 to replace
+  the yanked 0.2.17 release.
+
+### Fixed
+
+- **The macOS tray can find Homebrew's GitHub CLI.** When `gh` is missing
+  from the app's `PATH`, Copilot tries the standard Homebrew locations.
+  An explicit `[copilot] gh_binary` still pins the only executable tried
+  (#708).
+
+- **macOS: the System theme follows the OS again after Light or Dark (#709).**
+  Picking an explicit theme pinned the popover window's appearance, and the
+  page then read that pin back as the OS preference, so switching to System
+  kept the last choice. System now unpins the window.
+
+- **Linux tray: System follows the desktop theme again after a manual choice.**
+  The popover no longer feeds its own color preference back into GTK when
+  switching from Light or Dark to System.
+
+- **Command Code monthly spend no longer shrinks when you hold extra credits.**
+  Purchased and free credits were counted as unspent plan allowance, so $5 of
+  purchased credit hid $5 of monthly use. Only the plan's own monthly balance
+  is compared with its allowance now; the credit balance still sums every pool.
+  When the service omits the monthly balance, the monthly window is unavailable
+  rather than shown as fully spent (#711).
+
+## [1.56.0] — 2026-12-01
+
+### Added
+
+- **KDE plasmoid in Brazilian Portuguese.** The settings, popup controls, and
+  status messages follow Plasma's language. Install GNU gettext before
+  building the plasmoid to include translations.
+
+- **XFCE panel frontend** (`xfce/`). `ai-usagebar-genmon` adapts the widget's
+  JSON output to the Generic Monitor plugin: the panel shows the widget
+  label and a monospace tooltip, and can open the TUI on click. The installer
+  copies the adapter only; add the monitor in the XFCE panel's settings.
+
+- **GNOME: an optional desktop widget.** The GNOME Shell 45–51 extension can
+  show usage on the desktop of the primary monitor, with the click menu's
+  provider tabs, header and metric rows in a denser card. Off by default; the
+  corner, margins, providers and detail rows are set in preferences.
+
+### Changed
+
+- **Antigravity's direct Google Cloud Code OAuth fallback is now opt-in
+  (`[antigravity] oauth_fallback`, default `false`).** By default, Antigravity
+  quota collection uses only local/official sources (status line, loopback
+  `language_server` RPC, and `agy -p "/quota"`), never sending direct OAuth
+  requests to `cloudcode-pa.googleapis.com` (including plan lookups) or
+  refreshing Google OAuth tokens. When no local source answers, the last cached
+  reading is kept stale if available. The legacy fallback remains opt-in for
+  users whose agreement with Google permits direct access. Named status-line
+  accounts never make direct Cloud Code calls, including plan lookups.
+
+### Fixed
+
+- **macOS menu bar honors `[openai] show_default_account`.** The setting
+  arrived with Codex account switching (#246), but the menu bar kept listing
+  the unnamed Codex entry beside the named ones. After a switch that entry is
+  the active login, so it appeared twice in the provider menu and the vendor
+  cycle, and Overview fetched it twice. With named accounts and the setting at
+  `false`, the entry is now left out, as in the TUI and the report (#697).
+
+- **The documented macOS config file is the one the binary reads.** On macOS
+  the default config is `~/Library/Application Support/ai-usagebar/config.toml`,
+  but the README and `docs/configuration.md` named only
+  `~/.config/ai-usagebar/config.toml`, which is read only when the Application
+  Support file does not exist. They now give both paths and the fallback, and
+  `DEVELOPMENT.md` no longer says the `~/.config` file wins when both exist.
+
+- **An open status-page incident declared with no impact no longer marks its
+  provider as degraded.** Statuspage draws an incident whose impact is `none`
+  in black, and the provider status mark ranked it like `minor`. An open
+  incident naming one of the provider's components while that component
+  stayed operational therefore coloured the provider yellow
+  (`degraded_performance`). Such an incident now adds no mark, and a
+  component the page flags still marks the provider (#704).
+
 ## [1.55.2] — 2026-11-27
 
 ### Fixed
@@ -5895,7 +6106,12 @@ vendors. Highlights:
 - Live API smoke test suite (`make smoke`) that exercises the real
   undocumented endpoints to detect schema drift before users do.
 
-[Unreleased]: https://github.com/akitaonrails/ai-usagebar/compare/v1.55.2...HEAD
+[Unreleased]: https://github.com/akitaonrails/ai-usagebar/compare/v1.58.0...HEAD
+[1.58.0]: https://github.com/akitaonrails/ai-usagebar/compare/v1.57.2...v1.58.0
+[1.57.2]: https://github.com/akitaonrails/ai-usagebar/compare/v1.57.1...v1.57.2
+[1.57.1]: https://github.com/akitaonrails/ai-usagebar/compare/v1.57.0...v1.57.1
+[1.57.0]: https://github.com/akitaonrails/ai-usagebar/compare/v1.56.0...v1.57.0
+[1.56.0]: https://github.com/akitaonrails/ai-usagebar/compare/v1.55.2...v1.56.0
 [1.55.2]: https://github.com/akitaonrails/ai-usagebar/compare/v1.55.1...v1.55.2
 [1.55.1]: https://github.com/akitaonrails/ai-usagebar/compare/v1.55.0...v1.55.1
 [1.55.0]: https://github.com/akitaonrails/ai-usagebar/compare/v1.54.0...v1.55.0

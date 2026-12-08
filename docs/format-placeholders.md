@@ -151,6 +151,11 @@ selects — most of the time both are `0`.
 Session and weekly families are empty when the API omits that window. The
 default widget automatically uses weekly values for a weekly-only response.
 
+When a response supplies only a relative reset interval, cached readings keep
+the deadline anchored to their original timestamp. Reusing them during the
+cache TTL, rate-limit backoff, or a failed refresh does not restart the countdown.
+An explicit reset timestamp from the API takes priority.
+
 `{oai_resets_available}` is the number of banked rate-limit reset credits —
 the ones Codex lets you redeem by hand, not the automatic window rollover in
 `{oai_session_reset}`. `{oai_resets}` is the compact count (`2 resets
@@ -551,11 +556,12 @@ elapsed or pace placeholders.
 
 The rolling windows are priced in dollars, so the `*_used` and `*_cap`
 placeholders expand to money rather than counts. The monthly family describes
-the plan's credit allowance as a window: `{cc_monthly_used}` is the spend
-derived from the credit ledger against the plan pool, and
-`{cc_monthly_reset}` is the subscription's billing period end, when the
-ledger refills. A plan the release does not know, or a response without the
-credit ledger, leaves the monthly family and `{cc_credits_reset}` at `—`.
+the plan's credit allowance as a window: `{cc_monthly_used}` and
+`{cc_credits_spent}` reflect only the plan's monthly pool. `{cc_credits}`
+sums the spendable monthly, purchased, and free credits. An unknown plan or
+missing monthly balance leaves the monthly spend and window at `—`.
+The window resets at the subscription's billing period end, which is also
+shown separately as `{cc_credits_reset}` when available.
 `{session_pct}` and `{weekly_pct}` alias the 5-hour and weekly windows.
 
 

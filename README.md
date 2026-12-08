@@ -25,7 +25,8 @@ codebase.
 - Native integrations are available for Omarchy, GNOME Shell, KDE Plasma 6,
   and a macOS/Windows system-tray popover (`ai-usagebar-tray`, opt-in on Linux,
   see [Linux tray](#linux-tray-opt-in)). An experimental
-  GTK tray frontend for Linux Mint is in [`linux-mint/`](linux-mint/README.md).
+  GTK tray frontend for Linux Mint is in [`linux-mint/`](linux-mint/README.md), and
+  an XFCE panel frontend (Generic Monitor) is in [`xfce/`](xfce/README.md).
 - One bar item can cycle through enabled providers. `[ui] primary` controls the
   initial provider in both the widget and TUI.
 - Atomic caches and file locking prevent duplicate requests from multi-monitor
@@ -42,7 +43,8 @@ codebase.
 - A vendor that answers HTTP 429 is left alone for five minutes: the last good
   snapshot keeps showing marked as stale, or the entry reads "rate limited; next attempt in 4m"
   and no request is made until then (every vendor on the shared cache; Nous
-  Research has its own path).
+  Research has its own path). Droid, Grok Bot and Model Studio keep this wait
+  when a cached reading belongs to a previous login and cannot be reused.
 - `--pretty`, `--watch N`, and `make smoke` help with local testing and API
   response changes.
 
@@ -201,12 +203,18 @@ The `-bin` variant downloads the same x86_64 ELF that CI built and tested. The s
 
 ### Other Linux / macOS (crates.io)
 
+Install the CLI and TUI in `~/.cargo/bin/` with either command.
+
 ```bash
-cargo install ai-usagebar                # compile from source (needs rustup)
-cargo binstall ai-usagebar               # download prebuilt binary (needs cargo-binstall, no rustup)
+cargo install ai-usagebar --bin ai-usagebar --bin ai-usagebar-tui
+cargo binstall ai-usagebar --bin ai-usagebar --bin ai-usagebar-tui
 ```
 
-`cargo binstall` fetches the same x86_64 / aarch64 Linux tarball the AUR `-bin` package uses. Both install `ai-usagebar` + `ai-usagebar-tui` to `~/.cargo/bin/`.
+Source installation needs a Rust toolchain. With `cargo-binstall` installed,
+the second command downloads the prebuilt archive for your OS and
+architecture. Select both binaries explicitly because the Linux archive
+contains only the CLI and TUI. For the bundled macOS menu bar app, see the
+[macOS installation guide](macos/INSTALL.md).
 
 ### From source
 
@@ -296,7 +304,7 @@ Keychain entry is checked only after the env var and any inline key miss.
 | GitHub Copilot | GitHub CLI OAuth | Run `gh auth login --web`, then choose GitHub Copilot as the primary provider in Settings. ai-usagebar gets the token only with `gh auth token`; `GITHUB_COPILOT_TOKEN` is an optional explicit override. |
 | Z.AI | API key (`ZAI_API_KEY` env or `[zai] api_key` in config) | Set either. |
 | OpenRouter | API key (`OPENROUTER_API_KEY` env or `[openrouter] api_key` in config) | Set either. Multiple keys: one `[[openrouter.accounts]]` entry each. |
-| DeepSeek | API key (`DEEPSEEK_API_KEY` or config) | Set either and opt in. |
+| DeepSeek | API key (`DEEPSEEK_API_KEY` or config) | Set either and opt in. Set `DEEPSEEK_CURRENCY=CNY` or `USD` to choose the balance currency; otherwise USD is preferred when available. |
 | DeepInfra | API key (`DEEPINFRA_API_KEY` or config) | Set either and opt in. Reports prepaid balance and current-month spend. |
 | Kimi | Existing Kimi Code CLI login **or** API key (`KIMI_API_KEY` or config) | Opt in, then either log in with `kimi` (nothing to paste) or set an API key, which wins when present. A Kimi For Coding subscription can issue one at kimi.com/code/console. |
 | Kilo | API key (`KILO_API_KEY` env or `[kilo] api_key` in config) | Set either. Opt-in. For a team balance, also set `[kilo] organization_id`; omit it for the personal balance. |
@@ -309,7 +317,7 @@ Keychain entry is checked only after the env var and any inline key miss.
 | SuperGrok | Existing `grok login` (its `auth.json` key, or its ACP extension) | Opt in, install the official Grok CLI, and run `grok login`. This reports the consumer subscription pool — included usage, reset, per-product slices, and additional usage when billed. The Management API balance is a separate row. [Setup and limits](docs/grok.md). |
 | Grok Bot | Existing Grok Bot desktop sign-in (Linux and macOS) | Opt in, install the Grok Bot desktop app, and sign in to it once. This reports the app's weekly included-usage pool — not the Management API balance, and not the Grok Build subscription. Refreshed tokens stay in ai-usagebar's cache; the app's own file is never written. |
 | MiniMax | Token Plan subscription key | Opt in with `MINIMAX_API_KEY` or config. Choose the matching global or China region; pay-as-you-go keys do not work. |
-| Google Antigravity | Local Antigravity server, `agy` itself, saved Google session, or `agy` status line | Opt in. The desktop products provide quota through their local server. With the `agy` CLI installed, quota is read from `agy -p "/quota"` — the figures its own Models & Quota page shows — at most every two minutes. The `agy` CLI can also provide its live session quotas through the macOS and Linux status-line integration (see [Multiple Antigravity CLI accounts](#multiple-antigravity-cli-accounts-macos-and-linux)); the saved-session Cloud Code API fallback answers when neither can, and is labelled `Google API` in the TUI. |
+| Google Antigravity | Local Antigravity server, `agy` itself, `agy` status line, | Opt in. The desktop products provide quota through their local server. With the `agy` CLI installed, quota is read from `agy -p "/quota"` — the figures its own Models & Quota page shows — at most every two minutes. The `agy` CLI can also provide its live session quotas through the macOS and Linux status-line integration (see [Multiple Antigravity CLI accounts](#multiple-antigravity-cli-accounts-macos-and-linux)). Direct Google Cloud Code OAuth fallback (`cloudcode-pa.googleapis.com`, labelled `Google API` in the TUI) is disabled by default. See the [configuration reference](docs/configuration.md) for details. |
 | Cursor | Existing Cursor IDE or `cursor-agent` login | Opt in and sign in once. `cursor-agent` is the headless fallback. |
 | Kiro CLI | Existing kiro-cli login | Opt in and run `kiro-cli login` once. ai-usagebar refreshes the session when needed. |
 | Nous Research | OAuth device flow | Enable `[nous]`, click **Log in with Nous Research** in the Omarchy settings panel, or run `ai-usagebar auth nous login`. Credentials are kept in ai-usagebar's separate platform config directory (`~/.config/ai-usagebar/credentials.json` on Linux). |
@@ -400,9 +408,10 @@ and changing accounts cannot reuse another account's figures.
 
 Command Code meters spend rather than tokens, so its two rolling windows are
 priced in dollars: `$1.23 of $14.00` for the 5-hour window and `$5.24 of $35.00`
-for the weekly one. The monthly credit allowance renders as a third window with
-the derived spend against the plan's pool and a reset countdown from the
-subscription's billing period end.
+for the weekly one. When the plan allowance and monthly balance are known,
+the third window shows spend against the plan's monthly credits. Purchased
+and free credits still count toward the total balance, but never toward
+monthly spend. The subscription's billing period end supplies the reset.
 
 **There is no key to enter, and no key field in the settings panel.**
 Command Code appears in the provider selector but not in the key list, the same
@@ -497,6 +506,11 @@ stores, editor state, or browser state, and never writes the token to config or
 cache. `GITHUB_COPILOT_TOKEN` is an optional explicit environment override and
 takes precedence over GitHub CLI OAuth.
 
+On macOS, if `gh` is not found on the app's `PATH`, ai-usagebar tries the
+standard Homebrew locations. For a custom install, set `[copilot] gh_binary`
+to the full executable path; a configured path takes precedence and is the
+only one tried.
+
 ### Custom providers (static token)
 
 A service ai-usagebar does not know can still get a TUI tab and a
@@ -563,15 +577,17 @@ For each API-key vendor, ai-usagebar checks in this order:
 
 ### Security
 
-- Inline keys belong in `~/.config/ai-usagebar/config.toml` at mode `600`.
+- Inline keys belong in the config file (see [Configuration](#configuration))
+  at mode `600`.
   Redact them before committing that file to dotfiles. Environment variables
   remain the default and avoid storing keys in the config.
 - Claude and Codex credentials stay in files managed by their official CLIs.
 - SuperGrok credentials stay inside Grok Build. ai-usagebar reads the login's
   `key` from `auth.json` and uses it in the outgoing `Authorization` headers
   of the billing request and the remaining-resets RPC; it never copies,
-  caches, refreshes, or writes that key back. Auth/config files are also
-  hashed as opaque bytes to separate caches between logins.
+  caches, refreshes, or writes that key back. The direct requests use only a
+  current first-party Grok Build login, not other entries in the same file.
+  Auth/config files are hashed as opaque bytes to separate caches between logins.
 - Cursor's `state.vscdb` and `cursor-agent` fallback `auth.json` are read-only.
 - Antigravity's keyring entry and CLI OAuth file are read-only. A refreshed
   access token goes to `antigravity/oauth.json` in the cache dir (mode `600` on
@@ -648,9 +664,12 @@ is a file, not a Keychain item.
 
 ## Configuration
 
-The optional config file is `~/.config/ai-usagebar/config.toml`. Claude,
-Codex, Z.AI, and OpenRouter are enabled by default; other providers are
-opt-in.
+The optional config file is `$XDG_CONFIG_HOME/ai-usagebar/config.toml` on
+Linux (`~/.config/ai-usagebar/config.toml` when `XDG_CONFIG_HOME` is unset)
+and `~/Library/Application Support/ai-usagebar/config.toml` on macOS. If that
+file does not exist, an existing `~/.config/ai-usagebar/config.toml` is read
+instead. Claude, Codex, Z.AI, and OpenRouter are enabled by default; other
+providers are opt-in.
 
 Both binaries also accept `--config <PATH>` to read and write an alternate
 file instead of the default (`%APPDATA%\ai-usagebar\config\config.toml` on Windows).
@@ -1077,6 +1096,8 @@ On Hyprland the popover opens next to the bar on the monitor you clicked
 `[tray] hyprctl_binary` sets that executable's absolute path (default
 `/usr/bin/hyprctl`, `~` expanded, never searched on `PATH`) for NixOS or other
 installs outside `/usr/bin`.
+In **Settings → Appearance → Theme**, **System** uses the session's GTK
+appearance. **Light** and **Dark** override it for this tray app only.
 The tray item's id is `ai-usagebar-tray`, which is what Omarchy's tray uses to
 remember a pinned icon. Not available yet on Linux: a global shortcut, Open TUI, and
 self-update (install new releases the way you installed this one).
@@ -1086,10 +1107,11 @@ self-update (install new releases the way you installed this one).
 | Integration | Supported providers | Notes |
 |---|---|---|
 | [macOS menu bar](macos/README.md) | Whatever `usage --json` reports | `ai-usagebar-tray`: WKWebView popover + each ready provider's name and usage with a chart glyph. |
-| [GNOME Shell 45–51](gnome-extension/README.md) | Menu: whatever `usage --json` reports. Top bar: Claude, Codex, OpenCode Go, Z.AI, OpenRouter, DeepSeek, Antigravity | Usage overview with native provider submenus and configurable appearance; the top bar shows one indicator per provider switched on, optionally with pace arrows instead of bars. |
-| [GNOME Shell 42–44](gnome-extension-legacy/README.md) | Same as GNOME 45–51 | Legacy-imports frontend for Ubuntu 22.04 LTS and Debian 12; same panel, menu and preferences, with GNOME 42-era St/libadwaita fallbacks. |
+| [GNOME Shell 45–51](gnome-extension/README.md) | Menu and desktop widget: whatever `usage --json` reports. Top bar: Claude, Codex, OpenCode Go, Z.AI, OpenRouter, DeepSeek, Antigravity | Native menu, optional [desktop widget](gnome-extension/README.md#desktop-widget), and a top-bar indicator per selected provider. |
+| [GNOME Shell 42–44](gnome-extension-legacy/README.md) | Same menu and top-bar providers as GNOME 45–51 | Legacy top bar and click menu for Ubuntu 22.04 LTS and Debian 12. |
 | [KDE Plasma 6](kde-plasmoid/README.md) | Whatever `usage --json` reports | Provider tabs in the popup; vendor is per applet instance. |
 | [Linux Mint / Cinnamon](linux-mint/README.md) | Whatever `usage --json` reports | Experimental GTK dashboard with provider icons; left-click the status icon. |
+| [XFCE panel](xfce/README.md) | Same as the Waybar widget (`--vendor`) | Generic Monitor label + monospace tooltip; left-click opens the TUI. One monitor per provider. |
 | [Windows tray](windows/README.md) | Whatever `usage --json` reports | NotifyIcon + WebView2 popover; left-click the tray icon. |
 | [Claude Code mod](claude-code-mod/README.md) | Claude (Desktop accounts) | `/claude-account` in a Claude Code session: switch the Claude Desktop account, each with its quota. macOS. |
 
@@ -1403,8 +1425,8 @@ make clippy                                        # cargo clippy -D warnings
 - `q` / `Esc` / `Ctrl-C` — quit
 
 The TUI refreshes every 60 seconds. During a refresh it keeps the current values
-visible with a `↻` marker. If the request fails, the last snapshot remains on
-screen and is marked stale.
+visible with a `↻` marker. If the request fails, usable cached data is marked
+stale. If the provider cannot use its cache, the TUI shows the error.
 
 OpenRouter uses the same layout for balance, usage by period, and account tier:
 
@@ -1499,8 +1521,17 @@ Key bindings inside the overlay:
 - `Ctrl-S` — save and close
 - `Esc` — discard and close
 
-Save updates `~/.config/ai-usagebar/config.toml` through `toml_edit`, preserving
-comments and unrelated settings. The file is set to mode `600`.
+Use your terminal's **Paste** command (`Cmd-V` on macOS) to insert a key at
+the cursor; `Ctrl-V` only toggles visibility. In terminals that support
+bracketed paste, the entire paste is accepted only in a focused API-key
+field, with the primary-vendor picker closed. Empty text, control characters
+(including newlines), or a resulting key longer than 16 KiB are rejected
+without inserting a partial key. Pasting elsewhere does not trigger TUI
+shortcuts. Pasting does not save or reveal a masked key.
+
+Save updates the config file (its path on each OS is under
+[Configuration](#configuration)) through `toml_edit`, preserving comments and
+unrelated settings. The file is set to mode `600`.
 
 Omarchy's native QML form uses the same Rust persistence path and semantics.
 It never loads stored key values into the long-lived shell process: blank means
@@ -1510,6 +1541,7 @@ After saving:
 
 - TUI tabs fetch again immediately.
 - Waybar modules configured with `signal: 13` refresh through `SIGRTMIN+13`.
+- Waybar refresh signaling is skipped on macOS and Windows.
 - Other Waybar modules refresh on their next interval. Run
   `pkill -SIGUSR2 waybar` to force a full reload.
 
@@ -1517,6 +1549,7 @@ After saving:
 
 - One Dark palette by default.
 - Auto-merges with the active Omarchy theme at `~/.local/state/omarchy/current/theme/colors.toml` (the older `~/.config/omarchy/current/theme/colors.toml` location is still read when that file is absent).
+- The TUI picks up palette changes while open, using Omarchy's accent, selection, and status colors. Older theme color names still work.
 - Per-color overrides: `--color-low`, `--color-mid`, `--color-high`, `--color-critical` (claudebar-compatible).
 
 ## Changelog
