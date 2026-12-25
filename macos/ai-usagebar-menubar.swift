@@ -105,6 +105,8 @@ let POINT_CRITICAL_MIN = 10
 // weekly accounts). `{ull_balance}` (69) carries MartLLM's available USD.
 // `{explabs_balance}` (70) carries Experiential Labs's wallet balance.
 // {fw_monthly_cost} (71) carries Fireworks' rated month-to-date USD cost.
+// {ve_usd} (72) carries Venice's USD balance.
+// {okd_monthly_pct} / {okd_monthly_reset} (73-74) carry OpenKodo's monthly pool.
 // A final literal sentinel absorbs the widget's stale
 // suffix, preserving these fields.
 let FORMAT = "{plan};;{session_pct};;{session_reset};;{weekly_pct};;{weekly_reset};;" +
@@ -127,7 +129,8 @@ let FORMAT = "{plan};;{session_pct};;{session_reset};;{weekly_pct};;{weekly_rese
              "{cline_30d_pct};;{cline_30d_reset};;" +
              "{mst_monthly_pct};;{mst_monthly_reset};;" +
              "{synthetic_pct};;{synthetic_reset};;" +
-             "{kimi_monthly_pct};;{kimi_monthly_reset};;{ull_balance};;{explabs_balance};;{fw_monthly_cost}"
+             "{kimi_monthly_pct};;{kimi_monthly_reset};;{ull_balance};;{explabs_balance};;{fw_monthly_cost};;{ve_usd};;" +
+             "{okd_monthly_pct};;{okd_monthly_reset}"
 
 let FORMAT_WITH_SENTINEL = FORMAT + ";;__aiub_end__"
 
@@ -508,7 +511,7 @@ struct Snapshot {
     /// Label for that bar: the scoped model name ("Fable") or "Sonnet only".
     let sonnetLabel: String
     let extra: (pct: Int, spent: String, limit: String)?
-    /// Antigravity's optional fourth rate-limit window (Claude & GPT OSS
+    /// Antigravity's optional fourth rate-limit window (Third-party models
     /// weekly). This is distinct from `extra`, which is a monetary budget.
     var secondaryWeekly: Window? = nil
     var secondaryWeeklyLabel: String = ""
@@ -625,6 +628,11 @@ func parse(_ text: String, vendor: String) -> Snapshot? {
             sonnet = w
             sonnetLabel = "Monthly"
         }
+    } else if vendor == "openkodo" {
+        if let w = quotaWindow(73, 74, -1) {
+            sonnet = w
+            sonnetLabel = "Monthly"
+        }
     }
     let spent = t(8)
     let limit = t(9)
@@ -647,6 +655,7 @@ func parse(_ text: String, vendor: String) -> Snapshot? {
     case "martllm": balanceFieldIndex = 69
     case "explabs": balanceFieldIndex = 70
     case "fireworks": balanceFieldIndex = 71
+    case "venice": balanceFieldIndex = 72
     default: balanceFieldIndex = nil
     }
     let balance = balanceFieldIndex.flatMap { t($0).isEmpty ? nil : t($0) }
@@ -1155,7 +1164,7 @@ func accountLabels(inTOML text: String, vendor: String) -> [String] {
     for rawLine in text.components(separatedBy: .newlines) {
         let line = rawLine.trimmingCharacters(in: .whitespaces)
         if line.hasPrefix("[") {
-            inBlock = line == header
+            inBlock = tomlLineWithoutComment(line).trimmingCharacters(in: .whitespaces) == header
             continue
         }
         guard inBlock, line.hasPrefix("label") else { continue }
@@ -3019,8 +3028,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         guard let snap = parse(text, vendor: baseVendorId(VENDOR)) else {
             lastSnapshot = nil
-            let appearance = statusItem.button?.effectiveAppearance ?? NSApp.effectiveAppearance
-            statusItem.button?.attributedTitle = run(stripMarkup(text), menuBarTextColor(appearance))  // Loading… / ⚠
+            for item in rows.values { item.isHidden = true }
+            if let button = statusItem?.button {
+                button.attributedTitle = run(stripMarkup(text), menuBarTextColor(button.effectiveAppearance))
+            }
             let errorMsg = (obj["tooltip"] as? String).flatMap { $0.isEmpty ? nil : stripMarkup($0) }
                 ?? "\(entryDisplayName(VENDOR)) · \(stripMarkup(text))"
             headerItem.attributedTitle = run(errorMsg, .labelColor, NSFont.boldSystemFont(ofSize: 13))

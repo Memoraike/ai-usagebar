@@ -24,15 +24,15 @@ that carries an error shows that error instead of a 0% bar. A window the
 report omits is left out rather than drawn as empty.
 
 Antigravity is the first vendor with **two independent quota pools** (Gemini,
-and Claude & GPT OSS), each carrying its own 5-hour and weekly window. The menu
+and Third-party models), each carrying its own 5-hour and weekly window. The menu
 shows the report's `Session` and `Weekly` headings with one row per pool, and
 the **top bar** draws one segment per pool per window — see [Two-pool vendors](#two-pool-vendors).
 Quota comes from whichever Antigravity product is running locally (the app, the
 IDE, or an interactive `agy` session). When no local server is found, or a
-running `agy` cannot be queried, the binary falls back to the Google session
-Antigravity saved at sign-in: it asks `agy -p "/quota"` first when `agy` is
-installed, keeps `agy`'s last reading (marked stale) when `agy` does not
-answer. Direct Cloud Code requests are disabled by default. A product that
+running `agy` cannot be queried, the binary can use the saved sign-in and
+the installed CLI's [quota command](../docs/configuration.md#antigravity-cli-quota).
+If the CLI fails, a usable previous reading appears as stale.
+Direct Cloud Code requests are disabled by default. A product that
 is running but signed out reports its own sign-in error
 instead. For other failures, the extension can show the last cached figures
 until they age out.

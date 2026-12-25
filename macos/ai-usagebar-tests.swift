@@ -9,7 +9,7 @@
 // Run:  ./macos/run-tests.sh
 // Gate: pure-logic regression coverage for the review fixes.
 
-import Foundation
+import AppKit
 
 private var failures = 0
 
@@ -246,6 +246,22 @@ func snapshot(_ format: String, vendor: String, fields: [String]) -> Snapshot? {
     return parse(joined + ";;__aiub_end__", vendor: vendor)
 }
 
+func testUnavailableReadingHidesPreviousUsage() {
+    for status in ["Loading…", "⚠"] {
+        let app = AppDelegate()
+        for key in ["session", "weekly", "sonnet", "extra"] {
+            app.rows[key] = NSMenuItem()
+        }
+        app.lastSnapshot = parse("Pro;;62;;1h;;81;;2d;;;;;;;;;;", vendor: "anthropic")
+        app.consume(#"{"text":"\#(status)","tooltip":"No reading"}"#)
+        assertNil(app.lastSnapshot, "\(status) clears the previous snapshot")
+        assertEqual(app.rows.values.allSatisfy { $0.isHidden }, true,
+                    "\(status) hides the previous usage rows")
+        assertEqual(app.headerItem.attributedTitle?.string, "No reading",
+                    "\(status) keeps the CLI explanation")
+    }
+}
+
 func testParserBalances() {
     print("parser balances per vendor")
     // Build a field array long enough to cover the highest index a case needs.
@@ -395,9 +411,9 @@ func testParserBalances() {
     let agy = snapshot(FORMAT, vendor: "antigravity",
                        fields: fields(through: 30, set: [
                           0: "Pro", 1: "12", 2: "4h", 3: "34", 4: "5d",
-                          7: "78", 10: "Claude & GPT OSS", 11: "56", 12: "3h",
+                          7: "78", 10: "Third-party models", 11: "56", 12: "3h",
                           13: "20", 14: "30", 15: "40", 16: "agy",
-                          28: "Claude & GPT OSS", 29: "6d", 30: "50"
+                          28: "Third-party models", 29: "6d", 30: "50"
                        ]))
     assertEqual(agy?.session?.pct, 12, "antigravity Gemini 5h pct")
     assertEqual(agy?.weekly?.pct, 34, "antigravity Gemini weekly pct")
@@ -407,8 +423,8 @@ func testParserBalances() {
     assertEqual(agy?.secondaryWeekly?.elapsed, 50, "antigravity fourth elapsed")
     assertEqual(agy?.sessionLabel, "Gemini 5h", "antigravity primary 5h label")
     assertEqual(agy?.weeklyLabel, "Gemini Weekly", "antigravity primary weekly label")
-    assertEqual(agy?.sonnetLabel, "Claude & GPT OSS 5h", "antigravity third-party 5h label")
-    assertEqual(agy?.secondaryWeeklyLabel, "Claude & GPT OSS Weekly", "antigravity fourth label")
+    assertEqual(agy?.sonnetLabel, "Third-party models 5h", "antigravity third-party 5h label")
+    assertEqual(agy?.secondaryWeeklyLabel, "Third-party models Weekly", "antigravity fourth label")
     assertNil(agy?.extra, "antigravity fourth window is not a spend bar")
 
     // Z.AI's monthly MCP-tools pool fills the same fourth-window slot.
@@ -825,7 +841,22 @@ func testKimiMonthlyMirror() {
                 "Kimi fields retain their FORMAT indices")
     assertEqual(tokens[69], "{ull_balance}", "MartLLM balance is appended to FORMAT")
     assertEqual(tokens[70], "{explabs_balance}", "Experiential Labs balance is appended to FORMAT")
-    assertEqual(tokens[71], "{fw_monthly_cost}", "Fireworks cost is appended to FORMAT")
+    assertEqual(tokens[71], "{fw_monthly_cost}", "Fireworks cost retains its FORMAT index")
+    assertEqual(tokens[72], "{ve_usd}", "Venice balance retains its FORMAT index")
+    assertEqual(Array(tokens[73...74]), ["{okd_monthly_pct}", "{okd_monthly_reset}"],
+                "OpenKodo fields are appended to FORMAT")
+    let openkodo = snapshot(FORMAT, vendor: "openkodo", fields: fields(through: 74, set: [
+        0: "OpenKodo Pro", 1: "94", 2: "2h 30m", 3: "48", 4: "6d 1h", 16: "okd", 73: "19", 74: "29d 1h"
+    ]))
+    assertEqual(openkodo?.session?.pct, 94, "OpenKodo 5-hour window")
+    assertEqual(openkodo?.weekly?.pct, 48, "OpenKodo weekly window")
+    assertEqual(openkodo?.sonnet?.pct, 19, "OpenKodo monthly window")
+    assertEqual(openkodo?.sonnetLabel, "Monthly", "OpenKodo monthly label")
+    let venice = snapshot(FORMAT, vendor: "venice", fields: fields(through: 72, set: [
+        0: "Venice", 16: "ven", 72: "$50.23"
+    ]))
+    assertEqual(venice?.creditBalance, "$50.23", "Venice shows its USD balance")
+    assertEqual(venice?.hasUsageWindows, false, "Venice has no quota windows")
     assertEqual(tokens[65], "{synthetic_pct}", "existing Synthetic percentage index is unchanged")
     assertEqual(tokens[66], "{synthetic_reset}", "existing Synthetic reset index is unchanged")
 
@@ -892,9 +923,9 @@ func testOverviewHeadline() {
         session: Window(pct: 20, reset: "3h", elapsed: nil),
         weekly: Window(pct: 40, reset: "4d", elapsed: nil),
         sonnet: Window(pct: 60, reset: "2h", elapsed: nil),
-        sonnetLabel: "Claude & GPT OSS", extra: nil,
+        sonnetLabel: "Third-party models", extra: nil,
         secondaryWeekly: Window(pct: 95, reset: "6d", elapsed: nil),
-        secondaryWeeklyLabel: "Claude & GPT OSS")
+        secondaryWeeklyLabel: "Third-party models")
     assertEqual(app.overviewHeadline(antigravity).pct, 95,
                 "antigravity overview includes fourth window")
     // Cursor: the combined total, not the worse of the two pools.
@@ -1548,11 +1579,17 @@ func testCodexAccounts() {
                 ["openai"], "show_default_account = false is ignored without named Codex accounts")
     for header in ["[openai]", "[openai] # Work accounts"] {
         for newline in ["\n", "\r\n"] {
-            let text = [header, "show_default_account = false"].joined(separator: newline)
+            let text = [
+                header, "show_default_account = false",
+                "[[openai.accounts]] # Office", "label = \"work\"",
+                "[[openrouter.accounts]] # Another provider", "label = 'router'",
+                "[[openai.accounts]]# Home", "label = 'personal'",
+            ].joined(separator: newline)
+            let named = accountLabels(inTOML: text, vendor: "openai")
             let parsed: (String) -> String? = {
                 tomlValueInText(text, section: $0, key: "show_default_account")
             }
-            assertEqual(vendorEntries(active: "overview", catalog: ready, codexLabels: { labels },
+            assertEqual(vendorEntries(active: "overview", catalog: ready, codexLabels: { named },
                                       showDefaultSetting: parsed).map { $0.id },
                         ["openai@work", "openai@personal"],
                         "real TOML parsing keeps the default Codex account hidden across line endings and header comments")
@@ -1671,6 +1708,7 @@ struct TestRunner {
         testRingArc()
         testTomlParsing()
         testParserBalances()
+        testUnavailableReadingHidesPreviousUsage()
         testKimiMonthlyMirror()
         testOverviewHeadline()
         testVendorCycle()
