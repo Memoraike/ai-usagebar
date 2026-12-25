@@ -352,6 +352,24 @@ assert.match(barWidgetSource, /text:\s*root\.urgentPriority\s*\?\s*"󰀦"\s*:\s*
 assert.doesNotMatch(barWidgetSource, /\bIpcHandler\s*\{/);
 
 const panelSource = fs.readFileSync(new URL('./Panel.qml', import.meta.url), 'utf8');
+// The pool row needs a real choice: a lone pool is not a toggle.
+assert.match(panelSource, /id:\s*cursorPoolToggles\s*\n\s*visible:[^\n]*\n\s*&&\s*root\.providerPoolButtons\(\)\.length\s*>=\s*2/);
+// Brand colours: opt-in; a severity tint wins, brand only replaces plain foreground.
+assert.match(panelSource, /Model\.booleanSetting\(setting\("brandColors",\s*false\),\s*false\)/);
+assert.match(panelSource, /persistWidgetSettings\(\{\s*brandColors:\s*next\s*\}\)/);
+assert.match(barWidgetSource, /return warned \? base : root\.panelItem\.brandTint\(chip\.brandColor, base\)/);
+assert.match(fs.readFileSync(new URL('./SettingsView.qml', import.meta.url), 'utf8'), /signal\s+brandColorsRequested\(bool\s+enabled\)/);
+{
+  const norm = e => model.parseReport(JSON.stringify({ entries: [Object.assign({ id: 'anthropic', status: 'ready' }, e)] })).entries[0].brandColor;
+  assert.equal(norm({ brand_color: '#d97757' }), '#d97757');
+  assert.equal(norm({ brand_color: '#D97757' }), '#d97757');
+  for (const bad of ['red', '#fff', 'javascript:alert(1)', '#d977577', '#gggggg', 7, null]) assert.equal(norm({ brand_color: bad }), '');
+  assert.equal(norm({}), '');
+  const mix = model.blendBrandColor('#ff0000', 0, 1, 0);
+  assert.ok(Math.abs(mix.r - 0.8) < 1e-9 && Math.abs(mix.g - 0.2) < 1e-9 && Math.abs(mix.b) < 1e-9);
+  assert.equal(model.blendBrandColor('red', 1, 1, 1), null);
+  assert.ok(Math.abs(model.blendBrandColor('#000000', 1, 1, 1).r - 0.2) < 1e-9);
+}
 assert.match(panelSource, /^Panel\s*\{/m);
 assert.match(panelSource, /property\s+var\s+anchorItem:\s*null/);
 assert.match(panelSource, /property\s+var\s+hostWidget:\s*null/);
@@ -359,6 +377,9 @@ assert.match(panelSource, /SettingsView\s*\{/);
 assert.match(panelSource, /function\s+openSettings\s*\(/);
 assert.match(panelSource, /function\s+openEntry\s*\(/);
 assert.match(panelSource, /id:\s*chip\.id/);
+assert.match(panelSource, /Model\.selectionStatePath\(\s*Quickshell\.env\("XDG_CACHE_HOME"\),\s*Quickshell\.env\("HOME"\)\)/);
+assert.match(panelSource, /FileView\s*\{[\s\S]*?id:\s*selectionStateFile[\s\S]*?atomicWrites:\s*true/);
+assert.match(panelSource, /Model\.resolveRememberedEntryId\(\s*stateEntryId,\s*legacyRememberedEntryId\)/);
 assert.match(panelSource, /setting\("lastSelectedEntryId",\s*""\)/);
 assert.match(panelSource, /setting\("showValue",\s*true\)/);
 assert.match(panelSource, /setting\("showProvider",\s*false\)/);
@@ -428,8 +449,8 @@ assert.ok(
 // The panel brand mark colour-codes by the summary severity only when the
 // toggle is on; off, it keeps the classic binary foreground vs urgent when
 // the worst pool is critical.
-assert.match(panelSource, /foreground:\s*root\.colorCodeUsage\s*\n\s*\?\s*root\.severityColorOf\(root\.summary\.severity\s*\|\|\s*""\)/);
-assert.match(panelSource, /\(\(root\.summary\.severity\s*\|\|\s*""\)\s*===\s*"critical"\s*\n\s*\?\s*root\.urgent\s*:\s*root\.foreground\)/);
+assert.match(panelSource, /foreground:\s*root\.colorCodeUsage\s*\n\s*\?\s*\(\(root\.summary\.severity\s*\|\|\s*""\)\s*!==\s*""\s*\n\s*\?\s*root\.severityColorOf\(root\.summary\.severity\)/);
+assert.match(panelSource, /\(\(root\.summary\.severity\s*\|\|\s*""\)\s*===\s*"critical"\s*\n\s*\?\s*root\.urgent\s*\n\s*:\s*root\.brandTint\(/);
 assert.doesNotMatch(panelSource, /BrandMark[\s\S]*foreground:\s*root\.alarming\s*\?/m);
 const brandMarkSource = fs.readFileSync(new URL('./BrandMark.qml', import.meta.url), 'utf8');
 assert.match(brandMarkSource, /icons\/" \+ root\.brand/);
@@ -438,7 +459,8 @@ assert.ok(fs.existsSync(new URL('./icons/openai.svg', import.meta.url)));
 assert.ok(fs.existsSync(new URL('./icons/grok.svg', import.meta.url)));
 assert.ok(fs.existsSync(new URL('./icons/grokbot.svg', import.meta.url)));
 assert.ok(fs.existsSync(new URL('./icons/copilot.svg', import.meta.url)));
-assert.match(panelSource, /function\s+persistSelection\s*\(/);
+assert.match(panelSource, /function\s+persistSelection\s*\([\s\S]*?writeSelectionState\(next\)/);
+assert.doesNotMatch(panelSource, /persistWidgetSettings\(\{\s*lastSelectedEntryId:/);
 assert.match(panelSource, /Model\.settingsWithOverrides\(root\.settings,\s*root\.moduleName,\s*values\)/);
 assert.match(panelSource, /bar\.shell\.updateEntryInline\(root\.moduleName,\s*entry\)/);
 assert.match(panelSource, /persistSelection\(selectedEntryId\)/);
@@ -634,30 +656,61 @@ assert.equal(model.filteredEntries(mixedCaseAccounts, 'openrouter').length, 2);
 assert.equal(model.filteredEntries(openRouterAccounts, 'OPENROUTER@WORK')[0].id, 'openrouter@work');
 
 const priorWidgetSettings = {
-  provider: '', refreshIntervalSec: 90, futureSetting: {keep: true}, id: 'stale-id'
+  provider: '',
+  refreshIntervalSec: 90,
+  futureSetting: {keep: true},
+  lastSelectedEntryId: 'openrouter@personal',
+  id: 'stale-id'
 };
-const selectedWidgetSettings = model.settingsWithSelectedEntry(
-  priorWidgetSettings, 'akitaonrails.ai-usagebar', 'openrouter@personal');
-assert.deepEqual(JSON.parse(JSON.stringify(selectedWidgetSettings)), {
+const hiddenValueSettings = model.settingsWithOverrides(
+  priorWidgetSettings, 'akitaonrails.ai-usagebar', {showValue: false, lastSelectedEntryId: 'ignored'});
+assert.deepEqual(JSON.parse(JSON.stringify(hiddenValueSettings)), {
   id: 'akitaonrails.ai-usagebar',
   provider: '',
   refreshIntervalSec: 90,
   futureSetting: {keep: true},
-  lastSelectedEntryId: 'openrouter@personal'
+  showValue: false
 });
-assert.equal(priorWidgetSettings.lastSelectedEntryId, undefined);
-assert.equal(model.settingsWithSelectedEntry({}, 'akitaonrails.ai-usagebar', ''), null);
-const hiddenValueSettings = model.settingsWithOverrides(
-  selectedWidgetSettings, 'akitaonrails.ai-usagebar', {showValue: false});
-assert.equal(hiddenValueSettings.showValue, false);
-assert.equal(hiddenValueSettings.lastSelectedEntryId, 'openrouter@personal');
-assert.equal(selectedWidgetSettings.showValue, undefined);
+assert.equal(hiddenValueSettings.lastSelectedEntryId, undefined);
+assert.equal(priorWidgetSettings.showValue, undefined);
 const shownProviderSettings = model.settingsWithOverrides(
   hiddenValueSettings, 'akitaonrails.ai-usagebar', {showProvider: true});
 assert.equal(shownProviderSettings.showProvider, true);
 assert.equal(shownProviderSettings.showValue, false);
-assert.equal(shownProviderSettings.lastSelectedEntryId, 'openrouter@personal');
+assert.equal(shownProviderSettings.lastSelectedEntryId, undefined);
 assert.equal(hiddenValueSettings.showProvider, undefined);
+
+assert.equal(
+  model.selectionStatePath('/tmp/xdg-cache/', '/home/user'),
+  '/tmp/xdg-cache/ai-usagebar/omarchy-state.json'
+);
+assert.equal(
+  model.selectionStatePath('relative/cache', '/home/user/'),
+  '/home/user/.cache/ai-usagebar/omarchy-state.json'
+);
+assert.equal(model.selectionStatePath('', 'relative-home'), '');
+assert.equal(
+  model.serializeSelectionState('anthropic@work'),
+  '{"lastSelectedEntryId":"anthropic@work"}\n'
+);
+assert.equal(model.serializeSelectionState('   '), '');
+assert.equal(
+  model.parseSelectionState('{"lastSelectedEntryId":"  anthropic@work\\n "}'),
+  'anthropic@work'
+);
+assert.equal(model.parseSelectionState('{"lastSelectedEntryId":123}'), '');
+assert.equal(model.parseSelectionState('["anthropic"]'), '');
+assert.equal(model.parseSelectionState('not-json'), '');
+assert.equal(model.parseSelectionState('x'.repeat(5000)), '');
+assert.equal(
+  model.resolveRememberedEntryId('openai', 'anthropic@work'),
+  'openai'
+);
+assert.equal(
+  model.resolveRememberedEntryId('', 'anthropic@work'),
+  'anthropic@work'
+);
+assert.equal(model.resolveRememberedEntryId('', ''), '');
 const protectedSettings = model.settingsWithOverrides({}, 'akitaonrails.ai-usagebar', {
   id: 'wrong-id', constructor: 'ignored', prototype: 'ignored', showValue: false
 });
@@ -1168,6 +1221,16 @@ const copilotPrimary = model.parseSettingsSnapshot(JSON.stringify({
 assert.equal(copilotPrimary.ok, true);
 assert.equal(copilotPrimary.primary_choices[1].id, 'copilot');
 assert.equal(copilotPrimary.keys.some(key => key.id === 'copilot'), false);
+const noActiveBuiltin = model.parseSettingsSnapshot(JSON.stringify({
+  schema_version: 1, primary: '',
+  primary_choices: [{id: 'copilot', label: 'GitHub Copilot'}],
+  keys: []
+}));
+assert.equal(noActiveBuiltin.ok, true);
+assert.equal(noActiveBuiltin.primary, '');
+const kimiOnlyPatch = model.buildSettingsPatch(noActiveBuiltin.primary, [], [{id: 'kimi', enabled: true}]);
+assert.equal(kimiOnlyPatch.ok, true);
+assert.deepEqual(JSON.parse(kimiOnlyPatch.payload), {schema_version: 1, keys: {}, vendors: {kimi: true}});
 
 const patch = model.buildSettingsPatch('openai', [
   {id: 'kimi', action: 'set', value: 'secret-value'},
@@ -2294,13 +2357,13 @@ assert.equal(model.cursorPoolOf(null), '');
   assert.match(panel, /persistWidgetSettings\(\{\s*brandIcons:\s*next\s*\}\)/);
   assert.match(panel, /brand: root\.priorityOpen \|\| root\.settingsOpen \|\| !root\.brandIcons \? "" : Model\.brandIconFile\(root\.entry\)/);
   assert.match(settingsForm, /signal brandIconsRequested\(bool enabled\)/);
-  const displayKeys = ['showValue', 'brandIcons', 'tabNames', 'showProvider', 'colorCodeUsage', 'paceMarker', 'showAll'];
-  assert.deepEqual(displayKeys.map(key => manifest.barWidget.defaults[key]), [true, true, false, false, false, true, false]);
+  const displayKeys = ['showValue', 'brandIcons', 'tabNames', 'showProvider', 'colorCodeUsage', 'brandColors', 'paceMarker', 'showAll'];
+  assert.deepEqual(displayKeys.map(key => manifest.barWidget.defaults[key]), [true, true, false, false, false, false, true, false]);
   assert.deepEqual(manifest.barWidget.schema.filter(row => displayKeys.includes(row.key)).map(row => row.key), displayKeys);
-  assert.deepEqual(manifest.barWidget.schema.filter(row => displayKeys.includes(row.key)).map(row => row.defaultValue), [true, true, false, false, false, true, false]);
+  assert.deepEqual(manifest.barWidget.schema.filter(row => displayKeys.includes(row.key)).map(row => row.defaultValue), [true, true, false, false, false, false, true, false]);
   assert.deepEqual(
     Array.from(settingsForm.matchAll(/label: root\.tr\("toggle\.(\w+)"\)/g), match => match[1]),
-    ['show_value', 'brand_icons', 'tab_names', 'show_provider', 'color_code', 'pace_marker', 'show_all']);
+    ['show_value', 'brand_icons', 'tab_names', 'show_provider', 'color_code', 'brand_colors', 'pace_marker', 'show_all']);
   assert.match(settingsForm, /signal tabNamesRequested\(bool enabled\)/);
   // Without logos the names always show, so the switch is locked on.
   assert.match(settingsForm, /checked: root\.tabNames \|\| !root\.brandIcons\s*foreground[\s\S]*?enabled: root\.brandIcons && !root\.saving/);

@@ -146,24 +146,29 @@ pub async fn fetch_snapshot(
                 }
             }
             Ok(Err(AppError::Http { status, .. }))
-                if (400..500).contains(&status) && status != 429 =>
+                if crate::error::is_refresh_rejection(status) =>
             {
                 // A present refresh token the token endpoint has already
                 // retired (400 "Refresh token expired") used to abort here
                 // and serve the last cached weekly figure. An empty refresh
                 // token already continues with the current access token; this
-                // 4xx is the same situation. 429 and 5xx still abort, so a
-                // rate limit or an outage does not add a usage request.
+                // 4xx is the same situation. 408, 429 and 5xx still abort, so a
+                // timeout, rate limit or outage does not add a usage request.
                 // Clear the token-endpoint error the way the empty-refresh
                 // path does: only the usage request decides whether a
                 // diagnostic is shown.
                 cache.clear_last_error();
             }
             Ok(Err(AppError::Http { status, body })) => {
-                cache.write_last_error(status, &body);
+                let last_error = Some(cache.write_last_error(status, &body));
                 return with_oauth_plan(
                     &plan_label,
-                    handle_auth_failure(cache, plan_label.clone(), false),
+                    fallback_to_cache(
+                        cache,
+                        plan_label.clone(),
+                        last_error,
+                        AppError::Http { status, body },
+                    ),
                 );
             }
             Ok(Err(e)) if e.is_transient() => {
@@ -173,10 +178,10 @@ pub async fn fetch_snapshot(
                 );
             }
             Ok(Err(e)) => {
-                cache.write_last_error(0, &e.to_string());
+                let last_error = Some(cache.write_last_error(0, &e.to_string()));
                 return with_oauth_plan(
                     &plan_label,
-                    handle_auth_failure(cache, plan_label.clone(), false),
+                    fallback_to_cache(cache, plan_label.clone(), last_error, e),
                 );
             }
             Err(_elapsed) => {
@@ -361,7 +366,7 @@ async fn fetch_usage(client: &reqwest::Client, url: &str, creds: &OauthCreds) ->
         .await?;
 
     let status = resp.status();
-    let bytes = crate::vendor::read_body_capped(resp, crate::vendor::MAX_BODY_BYTES).await?;
+    let bytes = crate::vendor::read_body_preserving_status(resp).await?;
 
     if status.is_success() {
         // Validate it's a usage shape — keep claudebar's "must have five_hour"
@@ -535,6 +540,39 @@ mod tests {
         );
         assert_ne!(outcome.snapshot.plan, "Unknown");
         assert!(!outcome.stale);
+    }
+
+    #[tokio::test]
+    async fn an_oversized_usage_429_still_blocks_the_next_poll() {
+        let mut server = mockito::Server::new_async().await;
+        let usage = server
+            .mock("GET", "/api/oauth/usage")
+            .with_status(429)
+            .with_body(vec![b'x'; crate::vendor::MAX_BODY_BYTES + 1])
+            .expect(1)
+            .create_async()
+            .await;
+        let (_td, cache) = cache_fixture();
+        let creds = future_creds();
+        let client = reqwest::Client::new();
+        let endpoints = Endpoints {
+            usage: format!("{}/api/oauth/usage", server.url()),
+            token: format!("{}/v1/oauth/token", server.url()),
+        };
+        for _ in 0..2 {
+            fetch_snapshot(
+                &client,
+                &creds::CredsTarget::Explicit(creds.path().to_path_buf()),
+                &cache,
+                &endpoints,
+                Duration::ZERO,
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(cache.read_last_error().map(|(code, _)| code), Some(429));
+            assert!(cache.backoff_remaining().is_some());
+        }
+        usage.assert_async().await;
     }
 
     #[tokio::test]
@@ -1158,5 +1196,99 @@ mod tests {
             credits.next_expiry(),
             Some("2026-10-22T16:00:00Z".parse().unwrap())
         );
+    }
+
+    #[tokio::test]
+    async fn token_endpoint_non_rejection_http_without_cache_preserves_status_and_backoff() {
+        for (status, expect_backoff) in [(408u16, false), (429, true), (503, false)] {
+            let mut server = mockito::Server::new_async().await;
+            let refresh = server
+                .mock("POST", "/v1/oauth/token")
+                .with_status(status.into())
+                .with_body(r#"{"error":"temporarily_unavailable"}"#)
+                .expect(1)
+                .create_async()
+                .await;
+            let usage = server
+                .mock("GET", "/api/oauth/usage")
+                .expect(0)
+                .create_async()
+                .await;
+
+            let (_td, cache) = cache_fixture();
+            let creds = expired_creds_with_refresh();
+            let client = reqwest::Client::new();
+            let endpoints = Endpoints {
+                usage: format!("{}/api/oauth/usage", server.url()),
+                token: format!("{}/v1/oauth/token", server.url()),
+            };
+            let err = fetch_snapshot(
+                &client,
+                &creds::CredsTarget::Explicit(creds.path().to_path_buf()),
+                &cache,
+                &endpoints,
+                Duration::from_secs(0),
+            )
+            .await
+            .unwrap_err();
+
+            assert_eq!(err.plan(), Some("Claude Max"));
+            match &err {
+                AppError::WithPlan { source, .. } => match source.as_ref() {
+                    AppError::Http { status: got, .. } => assert_eq!(*got, status),
+                    other => panic!("expected Http error for {status}, got {other:?}"),
+                },
+                other => panic!("expected WithPlan(Http) for {status}, got {other:?}"),
+            }
+            assert_eq!(cache.read_last_error().map(|(code, _)| code), Some(status));
+            assert_eq!(cache.backoff_remaining().is_some(), expect_backoff);
+            refresh.assert_async().await;
+            usage.assert_async().await;
+        }
+    }
+
+    #[tokio::test]
+    async fn token_endpoint_schema_error_without_cache_is_not_a_credentials_error() {
+        let mut server = mockito::Server::new_async().await;
+        let refresh = server
+            .mock("POST", "/v1/oauth/token")
+            .with_status(200)
+            .with_body("{}")
+            .expect(1)
+            .create_async()
+            .await;
+        let usage = server
+            .mock("GET", "/api/oauth/usage")
+            .expect(0)
+            .create_async()
+            .await;
+
+        let (_td, cache) = cache_fixture();
+        let creds = expired_creds_with_refresh();
+        let client = reqwest::Client::new();
+        let endpoints = Endpoints {
+            usage: format!("{}/api/oauth/usage", server.url()),
+            token: format!("{}/v1/oauth/token", server.url()),
+        };
+        let err = fetch_snapshot(
+            &client,
+            &creds::CredsTarget::Explicit(creds.path().to_path_buf()),
+            &cache,
+            &endpoints,
+            Duration::from_secs(0),
+        )
+        .await
+        .unwrap_err();
+
+        assert_eq!(err.plan(), Some("Claude Max"));
+        match &err {
+            AppError::WithPlan { source, .. } => {
+                assert!(matches!(source.as_ref(), AppError::Schema(_)), "{err:?}");
+            }
+            other => panic!("expected WithPlan(Schema), got {other:?}"),
+        }
+        assert_eq!(cache.read_last_error().map(|(code, _)| code), Some(0));
+        refresh.assert_async().await;
+        usage.assert_async().await;
     }
 }

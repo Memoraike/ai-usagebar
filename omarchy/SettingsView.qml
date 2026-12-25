@@ -34,6 +34,7 @@ Column {
   property bool showProvider: false
   property bool showAll: false
   property bool colorCodeUsage: false
+  property bool brandColors: false
   property bool paceMarker: true
   property string uiLocale: "en"
   property string uiLocaleSetting: "auto"
@@ -71,7 +72,7 @@ Column {
   property bool saving: false
   readonly property bool canSave: !loading && !saving
     && (selectedPrimary !== "" || snapshot.primary_choices.length === 0
-        || vendorPendingCount > 0)
+        || vendorPendingCount > 0 || keyPendingCount > 0)
 
   signal saved()
   signal fallbackRequested()
@@ -81,6 +82,7 @@ Column {
   signal showProviderRequested(bool enabled)
   signal showAllRequested(bool enabled)
   signal colorCodeUsageRequested(bool enabled)
+  signal brandColorsRequested(bool enabled)
   signal paceMarkerRequested(bool enabled)
   signal uiLocaleRequested(string value)
   signal barWindowRequested(string value)
@@ -397,6 +399,16 @@ Column {
         fontFamily: root.fontFamily
         enabled: !root.saving
         onClicked: root.colorCodeUsageRequested(!root.colorCodeUsage)
+      }
+      Toggle {
+        width: parent.width
+        label: root.tr("toggle.brand_colors")
+        description: root.tr("toggle.brand_colors_desc")
+        checked: root.brandColors
+        foreground: root.foreground
+        fontFamily: root.fontFamily
+        enabled: !root.saving
+        onClicked: root.brandColorsRequested(!root.brandColors)
       }
       Toggle {
         width: parent.width

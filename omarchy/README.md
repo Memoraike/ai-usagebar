@@ -50,9 +50,11 @@ omarchy plugin remove akitaonrails.ai-usagebar
   closes it).
   While the panel is open the chips it is not showing dim to 45%, so the bar
   says which entry the panel belongs to.
-  The exact provider or named account is saved
-  in the widget's inline `shell.json` settings and restored after shell reloads
-  and sleep/unlock cycles. Right-click is not the settings shortcut.
+  The exact provider or named account is saved in
+  `~/.cache/ai-usagebar/omarchy-state.json` (under `$XDG_CACHE_HOME` when set),
+  keeping `~/.config/omarchy/shell.json` clean for user settings, and restored
+  after shell reloads and sleep/unlock cycles. Right-click is not the settings
+  shortcut.
 - Panel: click the gear or press `s` to open the native QML settings page.
   Its **Show usage value in the top bar** toggle switches between the normal
   icon-and-value label and a compact icon-only label without hiding panel or
@@ -175,6 +177,7 @@ omarchy bar set akitaonrails.ai-usagebar showAll true --json
 # Color-code bar values, panel meters, and the tooltip by usage level
 # (green → yellow → orange → red from the Omarchy theme). The default is false.
 omarchy bar set akitaonrails.ai-usagebar colorCodeUsage true --json
+omarchy bar set akitaonrails.ai-usagebar brandColors true --json
 
 # Draw a tick on each panel meter where an even burn would sit by now (in the
 # left reading, the share that should still remain). The default is true.
@@ -223,7 +226,9 @@ If the exact spelling is absent, matching ignores case. A base ID such as
 `anthropic` selects all accounts when there is no matching default entry.
 `showValue`,
 `showProvider`, and `showAll` change only the top-bar label; `colorCodeUsage`
-also recolors the panel meters and tooltip; `paceMarker` only adds or removes
+also recolors the panel meters and tooltip; `brandColors` (off by default)
+tints each provider logo with its brand color, softened toward the foreground,
+and a usage warning color still wins; `paceMarker` only adds or removes
 the tick on the panel meters; `barWindow`
 changes the top-bar value and its tooltip/hero echo; none hide report
 details or change provider fetching. Cursor is the exception to the window

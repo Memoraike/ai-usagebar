@@ -124,6 +124,7 @@ function normalizeEntry(raw) {
     short_name: cleanText(raw.short_name, 24),
     icon: cleanText(raw.icon, 8).trim(),
     brand: cleanText(raw.brand, 32).trim(),
+    brandColor: normalizeBrandColor(raw.brand_color),
     plan: cleanText(raw.plan, 240),
     status: error !== "" || raw.status === "error" ? "error" : "ready",
     error: error,
@@ -205,10 +206,52 @@ function selectedIndex(entries, selectedId) {
   return list.length > 0 ? 0 : -1
 }
 
+function cleanEntryId(value) {
+  return cleanText(value, 180)
+    .replace(/[\n\u2028\u2029]/g, " ")
+    .trim()
+}
+
+function selectionStatePath(xdgCacheHome, homeDir) {
+  var cacheRoot = cleanEntryId(xdgCacheHome).replace(/\/+$/, "")
+  if (cacheRoot.indexOf("/") === 0 && cacheRoot !== "")
+    return cacheRoot + "/ai-usagebar/omarchy-state.json"
+  var home = cleanEntryId(homeDir).replace(/\/+$/, "")
+  if (home.indexOf("/") === 0 && home !== "")
+    return home + "/.cache/ai-usagebar/omarchy-state.json"
+  return ""
+}
+
+function parseSelectionState(raw) {
+  if (typeof raw !== "string") return ""
+  var trimmed = raw.trim()
+  if (trimmed === "" || trimmed.length > 4096) return ""
+  try {
+    var parsed = JSON.parse(trimmed)
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return ""
+    if (typeof parsed.lastSelectedEntryId !== "string") return ""
+    return cleanEntryId(parsed.lastSelectedEntryId)
+  } catch (e) {
+    return ""
+  }
+}
+
+function serializeSelectionState(entryId) {
+  var selected = cleanEntryId(entryId)
+  if (selected === "") return ""
+  return JSON.stringify({ lastSelectedEntryId: selected }) + "\n"
+}
+
+function resolveRememberedEntryId(stateEntryId, legacySettingEntryId) {
+  var fromState = cleanEntryId(stateEntryId)
+  if (fromState !== "") return fromState
+  return cleanEntryId(legacySettingEntryId)
+}
+
 function preferredEntryId(entries, primaryProvider, rememberedEntryId) {
   var list = Array.isArray(entries) ? entries : []
   if (list.length === 0) return ""
-  var remembered = cleanText(rememberedEntryId, 180).trim()
+  var remembered = cleanEntryId(rememberedEntryId)
   if (remembered !== "") {
     var matches = entriesMatchingId(list, remembered)
     if (matches.length > 0) return matches[0].id
@@ -226,22 +269,18 @@ function settingsWithOverrides(settings, moduleName, overrides) {
   var current = settings && typeof settings === "object" && !Array.isArray(settings)
     ? settings : {}
   for (var key in current) {
-    if (key === "id" || key === "__proto__" || key === "constructor" || key === "prototype")
+    if (key === "id" || key === "lastSelectedEntryId" || key === "__proto__"
+        || key === "constructor" || key === "prototype")
       continue
     next[key] = current[key]
   }
   for (var overrideKey in overrides) {
-    if (overrideKey === "id" || overrideKey === "__proto__" || overrideKey === "constructor"
+    if (overrideKey === "id" || overrideKey === "lastSelectedEntryId"
+        || overrideKey === "__proto__" || overrideKey === "constructor"
         || overrideKey === "prototype") continue
     next[overrideKey] = overrides[overrideKey]
   }
   return next
-}
-
-function settingsWithSelectedEntry(settings, moduleName, entryId) {
-  var selected = cleanText(entryId, 180).trim()
-  if (selected === "") return null
-  return settingsWithOverrides(settings, moduleName, { lastSelectedEntryId: selected })
 }
 
 function booleanSetting(value, fallback) {
@@ -591,6 +630,29 @@ function anyAlarming(entries) {
   return false
 }
 
+// The report sends a lowercase #rrggbb next to `brand`, or nothing. Anything
+// else is dropped so a hostile or garbled value never reaches a colour binding.
+function normalizeBrandColor(value) {
+  var text = typeof value === "string" ? value.trim() : ""
+  return /^#[0-9a-f]{6}$/i.test(text) ? text.toLowerCase() : ""
+}
+
+// Muted brand tint: 80% brand, 20% of the current foreground (channels 0..1).
+// Returns null for an invalid brand colour so the caller keeps its own tint.
+function blendBrandColor(brandHex, fgR, fgG, fgB) {
+  var hex = normalizeBrandColor(brandHex)
+  if (hex === "") return null
+  var fg = [Number(fgR), Number(fgG), Number(fgB)]
+  var out = {}
+  var names = ["r", "g", "b"]
+  for (var i = 0; i < 3; i++) {
+    var brand = parseInt(hex.substr(1 + i * 2, 2), 16) / 255
+    var mix = brand * 0.8 + (isFinite(fg[i]) ? fg[i] : 0) * 0.2
+    out[names[i]] = Math.min(1, Math.max(0, mix))
+  }
+  return out
+}
+
 // The mark an entry is drawn with. The report names the provider — its own
 // for a built-in, the one a `[[custom]]` provider borrowed through `brand` —
 // and this file owns the artwork, because each frontend ships its own. An
@@ -701,6 +763,7 @@ function barChips(entries, selected, showAll, showValue, showProvider, loading, 
       // The bar turns each chip into a target for its own entry.
       id: entry.id,
       brand: brand,
+      brandColor: brand !== "" ? normalizeBrandColor(entry.brandColor) : "",
       icon: brand !== "" ? providerIcon(entry) : (labelOnly ? "" : "󰚩"),
       tag: tag,
       labelOnly: labelOnly,
@@ -1833,7 +1896,7 @@ function parseSettingsSnapshot(raw) {
         break
       }
     }
-    if (!primaryAvailable) primary = choices.length > 0 ? choices[0].id : ""
+    if (!primaryAvailable) primary = ""
     return { ok: true, error: "", primary: primary, primary_choices: choices, keys: keys, vendors: vendors }
   } catch (error) {
     return { ok: false, error: "The settings command returned invalid JSON.", primary: "", primary_choices: [], keys: [], vendors: [] }

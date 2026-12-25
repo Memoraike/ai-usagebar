@@ -145,11 +145,20 @@ Panel {
   readonly property int refreshIntervalSec: Math.max(30, Math.min(3600,
     Number(setting("refreshIntervalSec", 300)) || 300))
   readonly property string configuredProvider: String(setting("provider", "") || "").trim()
-  readonly property string rememberedEntryId: String(setting("lastSelectedEntryId", "") || "").trim()
+  property string selectionStatePath: Model.selectionStatePath(
+    Quickshell.env("XDG_CACHE_HOME"),
+    Quickshell.env("HOME"))
+  property string stateEntryId: ""
+  property bool selectionStateInitialized: false
+  readonly property string legacyRememberedEntryId: Model.cleanEntryId(setting("lastSelectedEntryId", ""))
+  readonly property string rememberedEntryId: Model.resolveRememberedEntryId(
+    stateEntryId,
+    legacyRememberedEntryId)
   readonly property bool showValue: Model.booleanSetting(setting("showValue", true), true)
   readonly property bool showProvider: Model.booleanSetting(setting("showProvider", false), false)
   readonly property bool showAll: Model.booleanSetting(setting("showAll", false), false)
   readonly property bool colorCodeUsage: Model.booleanSetting(setting("colorCodeUsage", false), false)
+  readonly property bool brandColors: Model.booleanSetting(setting("brandColors", false), false)
   readonly property bool paceMarker: Model.booleanSetting(setting("paceMarker", true), true)
   readonly property string uiLocaleSetting: String(setting("uiLocale", "auto") || "auto")
   // Bind Qt.locale so Auto tracks the shell language without a restart.
@@ -268,6 +277,14 @@ Panel {
     return foreground
   }
 
+  // Brand tint for a provider mark: 80% brand, 20% of `base` (the tint the
+  // mark would have had). Off, or no brand colour: `base` unchanged.
+  function brandTint(brandColor, base) {
+    if (!brandColors) return base
+    var mixed = Model.blendBrandColor(brandColor, base.r, base.g, base.b)
+    return mixed ? Qt.rgba(mixed.r, mixed.g, mixed.b, 1) : base
+  }
+
   function severityHexOf(severity) {
     if (!colorCodeUsage) return ""
     if (severity === "critical") return hexRed
@@ -292,6 +309,51 @@ Panel {
     function onUrgentChanged() { themeColorsFile.reload() }
     function onAccentChanged() { themeColorsFile.reload() }
     function onForegroundChanged() { themeColorsFile.reload() }
+  }
+
+  FileView {
+    id: selectionStateFile
+    path: root.selectionStatePath
+    preload: false
+    blockAllReads: true
+    atomicWrites: true
+    printErrors: false
+  }
+
+  function reloadSelectionState() {
+    if (selectionStatePath === "") {
+      stateEntryId = ""
+      return
+    }
+    if (selectionStateInitialized) selectionStateFile.reload()
+    selectionStateInitialized = true
+    stateEntryId = Model.parseSelectionState(selectionStateFile.text())
+  }
+
+  function applySelectionState(entryId) {
+    var next = Model.cleanEntryId(entryId)
+    if (next === "" || next === stateEntryId) return
+    stateEntryId = next
+  }
+
+  function broadcastSelectionState(entryId) {
+    if (!bar || typeof bar.moduleWidgets !== "function") return
+    var peers = bar.moduleWidgets(root.moduleName) || []
+    for (var i = 0; i < peers.length; i++) {
+      var peerPanel = peers[i] ? peers[i].panelItem : null
+      if (peerPanel && peerPanel !== root && typeof peerPanel.applySelectionState === "function")
+        peerPanel.applySelectionState(entryId)
+    }
+  }
+
+  function writeSelectionState(entryId) {
+    var next = Model.cleanEntryId(entryId)
+    if (next === "") return
+    stateEntryId = next
+    var payload = Model.serializeSelectionState(next)
+    if (selectionStatePath !== "" && payload !== "")
+      selectionStateFile.setText(payload)
+    broadcastSelectionState(next)
   }
 
   function syncSelection() {
@@ -324,6 +386,8 @@ Panel {
   }
 
   function persistWidgetSettings(values) {
+    if (stateEntryId === "" && legacyRememberedEntryId !== "")
+      writeSelectionState(legacyRememberedEntryId)
     // Quattro persists inline widget settings in shell.json and pushes them
     // live to every monitor. Keep every existing setting, including settings
     // introduced by future versions, and apply only the requested overrides.
@@ -340,8 +404,9 @@ Panel {
   }
 
   function persistSelection(entryId) {
-    if (String(entryId || "").trim() === rememberedEntryId) return
-    persistWidgetSettings({ lastSelectedEntryId: entryId })
+    var next = Model.cleanEntryId(entryId)
+    if (next === "" || (next === stateEntryId && next === rememberedEntryId)) return
+    writeSelectionState(next)
   }
 
   function setShowValue(enabled) {
@@ -370,6 +435,12 @@ Panel {
     var next = enabled === true
     if (next === colorCodeUsage) return
     persistWidgetSettings({ colorCodeUsage: next })
+  }
+
+  function setBrandColors(enabled) {
+    var next = enabled === true
+    if (next === brandColors) return
+    persistWidgetSettings({ brandColors: next })
   }
 
   function setPaceMarker(enabled) {
@@ -918,6 +989,7 @@ Panel {
         next.push({
           id: chip.id,
           brand: chip.brand,
+          brandColor: chip.brandColor || "",
           icon: chip.icon,
           labelOnly: chip.labelOnly,
           label: chip.label,
@@ -950,6 +1022,7 @@ Panel {
       next.push({
         id: chip.id,
         brand: chip.brand,
+        brandColor: chip.brandColor || "",
         icon: chip.icon,
         labelOnly: chip.labelOnly,
         label: label,
@@ -1050,6 +1123,8 @@ Panel {
     return Model.autoTextSafe(statusMessage() || root.tr("app.name"))
   }
 
+  Component.onCompleted: reloadSelectionState()
+  onSelectionStatePathChanged: if (selectionStateInitialized) reloadSelectionState()
   onEntriesChanged: Qt.callLater(syncSelection)
   onConfiguredProviderChanged: Qt.callLater(syncSelection)
   onRememberedEntryIdChanged: Qt.callLater(restoreRememberedSelection)
@@ -1250,10 +1325,15 @@ Panel {
                   : (root.brandIcons ? Model.providerIcon(root.entry) : "󰚩")
                 // Colour-coding: full RAG from worst pool. Off: same aggregate,
                 // binary foreground vs urgent when worst is critical.
+                // A severity tint wins over the brand colour; the brand
+                // colour only replaces the plain foreground.
                 foreground: root.colorCodeUsage
-                  ? root.severityColorOf(root.summary.severity || "")
+                  ? ((root.summary.severity || "") !== ""
+                    ? root.severityColorOf(root.summary.severity)
+                    : root.brandTint(root.entry ? root.entry.brandColor : "", root.foreground))
                   : ((root.summary.severity || "") === "critical"
-                    ? root.urgent : root.foreground)
+                    ? root.urgent
+                    : root.brandTint(root.entry ? root.entry.brandColor : "", root.foreground))
                 fontFamily: root.fontFamily
                 fontSize: Style.font.display
               }
@@ -1399,6 +1479,7 @@ Panel {
             showProvider: root.showProvider
             showAll: root.showAll
             colorCodeUsage: root.colorCodeUsage
+            brandColors: root.brandColors
             paceMarker: root.paceMarker
             uiLocale: root.uiLocale
             uiLocaleSetting: root.uiLocaleSetting
@@ -1414,6 +1495,7 @@ Panel {
             onShowProviderRequested: function(enabled) { root.setShowProvider(enabled) }
             onShowAllRequested: function(enabled) { root.setShowAll(enabled) }
             onColorCodeUsageRequested: function(enabled) { root.setColorCodeUsage(enabled) }
+            onBrandColorsRequested: function(enabled) { root.setBrandColors(enabled) }
             onPaceMarkerRequested: function(enabled) { root.setPaceMarker(enabled) }
             onUiLocaleRequested: function(value) { root.setUiLocale(value) }
             onBarWindowRequested: function(value) { root.setBarWindow(value) }
@@ -1546,7 +1628,7 @@ Panel {
                     height: providerList.markSize
                     brand: Model.brandIconFile(providerTab.modelData)
                     fallback: Model.providerIcon(providerTab.modelData)
-                    foreground: providerTab.tint
+                    foreground: root.brandTint(providerTab.modelData.brandColor, providerTab.tint)
                     fontFamily: root.fontFamily
                     fontSize: providerList.markSize
                   }
@@ -1572,6 +1654,7 @@ Panel {
           Flow {
             id: cursorPoolToggles
             visible: !root.settingsOpen && !root.priorityOpen && (root.cursorEntry || root.antigravityEntry)
+              && root.providerPoolButtons().length >= 2
             width: parent.width
             height: visible ? implicitHeight : 0
             flow: Flow.LeftToRight
